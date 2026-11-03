@@ -41,24 +41,29 @@ func TestUsageAggregateRouteUsesExistingAdminAuth(t *testing.T) {
 	r.Use(sessions.Sessions("aggregate-test", cookie.NewStore([]byte("01234567890123456789012345678901"))))
 	SetApiRouter(r)
 	t.Setenv("CARPOOL_USAGE_AGGREGATE_ENABLED", "true")
-	for _, actor := range []int{0, common.RoleCommonUser, common.RoleAdminUser} {
-		request := httptest.NewRequest(http.MethodPost, "/api/log/usage/aggregate", strings.NewReader(`{"version":1,"tokens":[]}`))
-		request.Header.Set("Content-Type", "application/json")
-		if actor != 0 {
-			request.Header.Set("Authorization", fmt.Sprintf("Bearer usage-aggregate-auth-%d", actor))
-			request.Header.Set("New-Api-User", fmt.Sprint(actor))
-		}
-		response := httptest.NewRecorder()
-		r.ServeHTTP(response, request)
-		if actor == 0 && response.Code != 401 {
-			t.Fatalf("anonymous=%d %s", response.Code, response.Body.String())
-		}
-		// Existing AdminAuth uses HTTP 200/success:false for insufficient role.
-		if actor == common.RoleCommonUser && (response.Code != 200 || !strings.Contains(response.Body.String(), `"success":false`)) {
-			t.Fatalf("ordinary role=%d %s", response.Code, response.Body.String())
-		}
-		if actor == common.RoleAdminUser && (response.Code != 200 || !strings.Contains(response.Body.String(), `"complete":true`)) {
-			t.Fatalf("admin=%d %s", response.Code, response.Body.String())
+	for _, endpoint := range []struct{ path, body string }{
+		{"/api/log/usage/aggregate", `{"version":1,"tokens":[]}`},
+		{"/api/log/usage/report", `{"version":2,"tokens":[],"group_bys":["day","model","key"],"timezone":"UTC"}`},
+	} {
+		for _, actor := range []int{0, common.RoleCommonUser, common.RoleAdminUser} {
+			request := httptest.NewRequest(http.MethodPost, endpoint.path, strings.NewReader(endpoint.body))
+			request.Header.Set("Content-Type", "application/json")
+			if actor != 0 {
+				request.Header.Set("Authorization", fmt.Sprintf("Bearer usage-aggregate-auth-%d", actor))
+				request.Header.Set("New-Api-User", fmt.Sprint(actor))
+			}
+			response := httptest.NewRecorder()
+			r.ServeHTTP(response, request)
+			if actor == 0 && response.Code != 401 {
+				t.Fatalf("anonymous=%d %s", response.Code, response.Body.String())
+			}
+			// Existing AdminAuth uses HTTP 200/success:false for insufficient role.
+			if actor == common.RoleCommonUser && (response.Code != 200 || !strings.Contains(response.Body.String(), `"success":false`)) {
+				t.Fatalf("ordinary role=%d %s", response.Code, response.Body.String())
+			}
+			if actor == common.RoleAdminUser && (response.Code != 200 || !strings.Contains(response.Body.String(), `"complete":true`)) {
+				t.Fatalf("admin=%d %s", response.Code, response.Body.String())
+			}
 		}
 	}
 }
