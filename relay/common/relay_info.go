@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/QuantumNous/new-api/internal/cachepolicy"
 	"strconv"
 	"strings"
 	"time"
@@ -154,8 +155,9 @@ type RelayInfo struct {
 	UseRuntimeHeadersOverride             bool
 	ParamOverrideAudit                    []string
 
-	PriceData              types.PriceData
-	CarpoolBillingSnapshot *types.CarpoolBillingSnapshot
+	PriceData               types.PriceData
+	CarpoolBillingSnapshot  *types.CarpoolBillingSnapshot
+	CacheReadPolicySnapshot *cachepolicy.Policy `json:"-"`
 
 	// TieredBillingSnapshot is a frozen snapshot of tiered billing rules
 	// captured at pre-consume time. Non-nil only when billing mode is "tiered_expr".

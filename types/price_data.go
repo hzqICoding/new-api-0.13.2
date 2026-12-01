@@ -13,6 +13,8 @@ type GroupRatioInfo struct {
 // Presence, not a zero-valued multiplier, distinguishes newly frozen carpool
 // billing from historical requests/tasks. This also lives in task private JSON.
 type CarpoolBillingSnapshot struct {
+	CacheReadMultiplier float64 `json:"cache_read_multiplier,omitempty"`
+	CacheRevision       int64   `json:"cache_revision,omitempty"`
 	Group               string  `json:"group"`
 	Model               string  `json:"model"`
 	Ratio               float64 `json:"ratio"`
@@ -36,6 +38,10 @@ func (s *CarpoolBillingSnapshot) AddLogFields(other map[string]interface{}) {
 	}
 	other["group_ratio"] = s.BaseGroupRatio
 	other["carpool_ratio"] = s.Ratio
+	if s.CacheRevision > 0 {
+		other["carpool_cache_read_multiplier"] = s.CacheReadMultiplier
+		other["carpool_cache_revision"] = s.CacheRevision
+	}
 	other["carpool_priced_at"] = s.PricedAt
 }
 

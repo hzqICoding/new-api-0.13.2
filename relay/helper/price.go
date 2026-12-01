@@ -2,6 +2,7 @@ package helper
 
 import (
 	"fmt"
+	"github.com/QuantumNous/new-api/internal/cachepolicy"
 	"strings"
 	"time"
 
@@ -54,8 +55,19 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) (group
 		if inGroup {
 			groupRatioInfo.CarpoolPricedAt = time.Now().Unix()
 		}
-		if matched {
-			snapshot := &types.CarpoolBillingSnapshot{Group: relayInfo.UsingGroup, Model: relayInfo.OriginModelName, Ratio: ratio, PricedAt: groupRatioInfo.CarpoolPricedAt, BaseGroupRatio: groupRatioInfo.GroupRatio, EffectiveGroupRatio: groupRatioInfo.GroupRatio * ratio, GroupSpecialRatio: groupRatioInfo.GroupSpecialRatio, HasSpecialRatio: groupRatioInfo.HasSpecialRatio}
+		var cacheRevision int64
+		cacheFactor := 1.0
+		if inGroup && cachepolicy.Supported(relayInfo.OriginModelName) {
+			if relayInfo.CacheReadPolicySnapshot == nil {
+				p := billing_setting.CacheReadPolicy()
+				relayInfo.CacheReadPolicySnapshot = &p
+			}
+			policy := relayInfo.CacheReadPolicySnapshot
+			cacheRevision = policy.Revision
+			cacheFactor = policy.Factor(relayInfo.UsingGroup, relayInfo.OriginModelName)
+		}
+		if matched || (inGroup && cacheRevision > 0 && cachepolicy.Supported(relayInfo.OriginModelName)) {
+			snapshot := &types.CarpoolBillingSnapshot{Group: relayInfo.UsingGroup, Model: relayInfo.OriginModelName, Ratio: ratio, CacheReadMultiplier: cacheFactor, CacheRevision: cacheRevision, PricedAt: groupRatioInfo.CarpoolPricedAt, BaseGroupRatio: groupRatioInfo.GroupRatio, EffectiveGroupRatio: groupRatioInfo.GroupRatio * ratio, GroupSpecialRatio: groupRatioInfo.GroupSpecialRatio, HasSpecialRatio: groupRatioInfo.HasSpecialRatio}
 			groupRatioInfo.GroupRatio = snapshot.EffectiveGroupRatio
 			groupRatioInfo.Carpool = snapshot
 			relayInfo.CarpoolBillingSnapshot = snapshot
@@ -64,6 +76,18 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) (group
 		// and log multiplier together, without changing legacy-only retry behavior.
 		if (previous != nil || groupRatioInfo.Carpool != nil) && relayInfo.TieredBillingSnapshot != nil {
 			snapshot := *relayInfo.TieredBillingSnapshot
+			if snapshot.CacheReadBaseExpr != "" {
+				f := 1.0
+				if groupRatioInfo.Carpool != nil {
+					f = groupRatioInfo.Carpool.CacheReadMultiplier
+				}
+				// Only supported expressions can acquire a cache factor. Always
+				// restore the frozen base when leaving a managed group on retry.
+				if adjusted, e := cachepolicy.AdjustExpression(snapshot.CacheReadBaseExpr, f); e == nil {
+					snapshot.ExprString = adjusted
+					snapshot.ExprHash = billingexpr.ExprHashString(adjusted)
+				}
+			}
 			snapshot.GroupRatio = groupRatioInfo.GroupRatio
 			snapshot.EstimatedQuotaAfterGroup = billingexpr.QuotaRound(snapshot.EstimatedQuotaBeforeGroup * snapshot.GroupRatio)
 			relayInfo.TieredBillingSnapshot = &snapshot
@@ -107,6 +131,9 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		return modelPriceHelperTiered(c, info, promptTokens, meta, groupRatioInfo)
 	}
 
+	if s := groupRatioInfo.Carpool; s != nil && s.CacheReadMultiplier != 0 && s.CacheReadMultiplier != 1 {
+		return types.PriceData{}, fmt.Errorf("cache read pricing requires a tiered expression")
+	}
 	var preConsumedQuota int
 	var modelRatio float64
 	var completionRatio float64
@@ -277,6 +304,14 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptT
 		return types.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", info.OriginModelName)
 	}
 
+	baseExpr := exprStr
+	if snapshot := groupRatioInfo.Carpool; snapshot != nil {
+		var err error
+		exprStr, err = cachepolicy.AdjustExpression(exprStr, snapshot.CacheReadMultiplier)
+		if err != nil {
+			return types.PriceData{}, err
+		}
+	}
 	estimatedCompletionTokens := 0
 	if meta.MaxTokens != 0 {
 		estimatedCompletionTokens = meta.MaxTokens
@@ -312,6 +347,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, promptT
 	snapshot := &billingexpr.BillingSnapshot{
 		BillingMode:               billing_setting.BillingModeTieredExpr,
 		ModelName:                 info.OriginModelName,
+		CacheReadBaseExpr:         baseExpr,
 		ExprString:                exprStr,
 		ExprHash:                  exprHash,
 		GroupRatio:                groupRatioInfo.GroupRatio,
