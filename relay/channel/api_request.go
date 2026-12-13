@@ -48,6 +48,7 @@ const (
 )
 
 var passthroughSkipHeaderNamesLower = map[string]struct{}{
+	"x-carpool-chat-scope": {},
 	// RFC 7230 hop-by-hop headers.
 	"connection":          {},
 	"keep-alive":          {},
@@ -518,6 +519,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 
+	setCodexChatScope(c, req, info)
 	traceCodexRequest(c, req, info)
 	resp, err := client.Do(req)
 	if err != nil {
