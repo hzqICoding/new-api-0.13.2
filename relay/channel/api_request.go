@@ -48,6 +48,8 @@ const (
 )
 
 var passthroughSkipHeaderNamesLower = map[string]struct{}{
+	"x-newapi-request-id": {},
+	"x-request-id":        {},
 	// RFC 7230 hop-by-hop headers.
 	"connection":          {},
 	"keep-alive":          {},
@@ -137,6 +139,9 @@ func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey str
 		}
 
 		name := strings.TrimSpace(afterPrefix[:end])
+		if isCorrelationHeader(name) {
+			return "", false, nil
+		}
 		if name == "" {
 			return "", false, fmt.Errorf("client_header placeholder name is empty: %q", template)
 		}
@@ -245,7 +250,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 			continue
 		}
 		key := strings.TrimSpace(strings.ToLower(k))
-		if key == "" {
+		if key == "" || isCorrelationHeader(key) {
 			continue
 		}
 

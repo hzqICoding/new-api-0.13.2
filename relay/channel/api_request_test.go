@@ -111,6 +111,22 @@ func TestProcessHeaderOverride_RuntimeOverrideIsFinalHeaderMap(t *testing.T) {
 	require.False(t, exists)
 }
 
+func TestProcessHeaderOverrideSkipsClientCorrelation(t *testing.T) {
+	for _, rule := range []string{"*", "re:.*"} {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil)
+		ctx.Request.Header.Set("X-Request-ID", "forged")
+		ctx.Request.Header.Set("X-Newapi-Request-ID", "forged")
+		ctx.Request.Header.Set("X-Safe", "ok")
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{HeadersOverride: map[string]any{
+			rule: "", "X-Newapi-Request-ID": "{client_header:X-Safe}", "X-Alias": "{client_header:X-Request-ID}",
+		}}}
+		headers, err := processHeaderOverride(info, ctx)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{"x-safe": "ok"}, headers)
+	}
+}
+
 func TestProcessHeaderOverride_PassthroughSkipsAcceptEncoding(t *testing.T) {
 	t.Parallel()
 

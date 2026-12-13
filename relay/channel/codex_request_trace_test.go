@@ -148,6 +148,32 @@ func TestCodexTraceRejectsInvalidServerIDAndClearsForgedHeader(t *testing.T) {
 	}
 }
 
+func TestCodexImageTraceAndSpoofedAliases(t *testing.T) {
+	for _, name := range []string{"x-newapi-request-id", "X-rEquest-ID"} {
+		if !shouldSkipPassthroughHeader(name) {
+			t.Fatal("correlation header eligible for passthrough")
+		}
+	}
+	for _, path := range []string{"generations", "edits", "variations"} {
+		c, info, _ := traceFixture(t)
+		req := httptest.NewRequest("POST", "http://codex2api:8080/v1/images/"+path, nil)
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=test")
+		req.Body = &traceUnreadableBody{}
+		req.Header["x-nEwApi-Request-Id"] = []string{"forged", "other"}
+		req.Header.Set("X-Request-ID", "forged")
+		traceCodexRequest(c, req, info)
+		if req.Header.Get(codexTraceHeader) != c.GetString(common.RequestIdKey) || req.Header.Get("X-Request-ID") != "" || len(req.Header) != 2 {
+			t.Fatal("bad image trace")
+		}
+		t.Setenv("CODEX_RELAY_TRACE_ENABLED", "false")
+		req.Header.Set("X-Request-ID", "forged")
+		traceCodexRequest(c, req, info)
+		if len(req.Header) != 1 {
+			t.Fatal("disabled trace forwarded an alias")
+		}
+	}
+}
+
 func TestCodexTraceChannelTestAndEmptyBody(t *testing.T) {
 	c, info, log := traceFixture(t)
 	c.Set(common.RequestIdKey, "")
