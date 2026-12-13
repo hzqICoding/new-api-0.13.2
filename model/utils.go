@@ -22,7 +22,7 @@ const (
 
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
-var batchQuotaFlushMu sync.Mutex
+var batchQuotaFlushMu sync.RWMutex
 
 func init() {
 	for i := 0; i < BatchUpdateTypeCount; i++ {

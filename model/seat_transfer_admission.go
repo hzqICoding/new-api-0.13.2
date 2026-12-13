@@ -13,8 +13,9 @@ func IsCarpoolSeatGroup(group string) bool {
 }
 
 type seatRelayState struct {
-	active   int
-	changing bool
+	active     int
+	changing   bool
+	lowBalance bool
 }
 
 var seatRelayAdmissions = struct {
@@ -30,6 +31,12 @@ func SeatRouteRevision() uint64 { return seatRouteRevision.Load() }
 
 // BeginSeatRelay keeps a same-process transfer from crossing request settlement.
 func BeginSeatRelay(userID int) func() {
+	release, _ := BeginSeatRelayWithStatus(userID)
+	return release
+}
+
+// BeginSeatRelayWithStatus distinguishes a low-wallet retry from a transfer.
+func BeginSeatRelayWithStatus(userID int) (release func(), lowBalanceBusy bool) {
 	seatRelayAdmissions.Lock()
 	defer seatRelayAdmissions.Unlock()
 	state := seatRelayAdmissions.users[userID]
@@ -37,8 +44,8 @@ func BeginSeatRelay(userID int) func() {
 		state = &seatRelayState{}
 		seatRelayAdmissions.users[userID] = state
 	}
-	if state.changing {
-		return nil
+	if state.changing || state.lowBalance {
+		return nil, state.lowBalance
 	}
 	state.active++
 	return func() {
@@ -48,7 +55,20 @@ func BeginSeatRelay(userID int) func() {
 		if state.active == 0 {
 			delete(seatRelayAdmissions.users, userID)
 		}
+	}, false
+}
+
+// TryExclusiveSeatRelay upgrades the current admitted request in place. The
+// middleware's deferred release covers retries, settlement and error returns.
+func TryExclusiveSeatRelay(userID int) bool {
+	seatRelayAdmissions.Lock()
+	defer seatRelayAdmissions.Unlock()
+	state := seatRelayAdmissions.users[userID]
+	if state == nil || state.active != 1 || state.changing || state.lowBalance {
+		return false
 	}
+	state.lowBalance = true
+	return true
 }
 
 func beginSeatTransfer(userID int) (func(), error) {

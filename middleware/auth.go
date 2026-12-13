@@ -332,9 +332,9 @@ func TokenAuth() func(c *gin.Context) {
 		revision := model.SeatRouteRevision()
 		token, err := model.ValidateUserToken(key)
 		if token != nil && model.IsCarpoolSeatGroup(token.Group) {
-			release := model.BeginSeatRelay(token.UserId)
+			release, busy := model.BeginSeatRelayWithStatus(token.UserId)
 			if release == nil {
-				abortSeatTransferRequest(c)
+				abortSeatAdmission(c, busy)
 				return
 			}
 			defer release()
@@ -429,6 +429,15 @@ func TokenAuth() func(c *gin.Context) {
 	}
 }
 
+func abortSeatAdmission(c *gin.Context, busy bool) {
+	if !busy {
+		abortSeatTransferRequest(c)
+		return
+	}
+	c.Header("Retry-After", "1")
+	abortWithOpenAiMessage(c, http.StatusTooManyRequests, "拼车余额较低，请等待上一笔请求结算后重试", types.ErrorCode("carpool_low_balance_busy"))
+}
+
 func abortSeatTransferRequest(c *gin.Context) {
 	c.Header("Retry-After", "1")
 	abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "座位换车中，请稍后重试", types.ErrorCode("seat_transfer_pending"))
@@ -441,9 +450,9 @@ func SeatTransferUserAdmission() gin.HandlerFunc {
 			return
 		}
 		userID := c.GetInt("id")
-		release := model.BeginSeatRelay(userID)
+		release, busy := model.BeginSeatRelayWithStatus(userID)
 		if release == nil {
-			abortSeatTransferRequest(c)
+			abortSeatAdmission(c, busy)
 			return
 		}
 		defer release()
