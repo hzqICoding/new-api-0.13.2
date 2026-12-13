@@ -173,6 +173,10 @@ func UpdateMidjourneyTaskBulk() {
 						shouldReturnQuota = true
 					}
 				}
+				release := model.BeginSeatRelay(task.UserId)
+				if release == nil {
+					continue
+				}
 				won, err := task.UpdateWithStatus(preStatus)
 				if err != nil {
 					logger.LogError(ctx, "UpdateMidjourneyTask task error: "+err.Error())
@@ -194,6 +198,7 @@ func UpdateMidjourneyTaskBulk() {
 						},
 					})
 				}
+				release()
 			}
 		}
 	}

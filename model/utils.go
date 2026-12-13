@@ -22,6 +22,7 @@ const (
 
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
+var batchQuotaFlushMu sync.Mutex
 
 func init() {
 	for i := 0; i < BatchUpdateTypeCount; i++ {
@@ -68,6 +69,10 @@ func batchUpdate() {
 
 	common.SysLog("batch update started")
 	for i := 0; i < BatchUpdateTypeCount; i++ {
+		// Serialize the quota snapshot and DB writes with seat transfers.
+		if i == BatchUpdateTypeUserQuota || i == BatchUpdateTypeTokenQuota {
+			batchQuotaFlushMu.Lock()
+		}
 		batchUpdateLocks[i].Lock()
 		store := batchUpdateStores[i]
 		batchUpdateStores[i] = make(map[int]int)
@@ -92,6 +97,9 @@ func batchUpdate() {
 			case BatchUpdateTypeChannelUsedQuota:
 				updateChannelUsedQuota(key, value)
 			}
+		}
+		if i == BatchUpdateTypeUserQuota || i == BatchUpdateTypeTokenQuota {
+			batchQuotaFlushMu.Unlock()
 		}
 	}
 	common.SysLog("batch update finished")

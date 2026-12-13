@@ -329,7 +329,23 @@ func TokenAuth() func(c *gin.Context) {
 			parts = strings.Split(key, "-")
 			key = parts[0]
 		}
+		revision := model.SeatRouteRevision()
 		token, err := model.ValidateUserToken(key)
+		if token != nil && model.IsCarpoolSeatGroup(token.Group) {
+			release := model.BeginSeatRelay(token.UserId)
+			if release == nil {
+				abortSeatTransferRequest(c)
+				return
+			}
+			defer release()
+			if revision != model.SeatRouteRevision() {
+				token, err = model.ValidateUserToken(key)
+			}
+			if token != nil && token.Status == model.TokenStatusSeatTransfer {
+				abortSeatTransferRequest(c)
+				return
+			}
+		}
 		if token != nil {
 			id := c.GetInt("id")
 			if id == 0 {
@@ -365,6 +381,13 @@ func TokenAuth() func(c *gin.Context) {
 		}
 
 		userCache, err := model.GetUserCache(token.UserId)
+		if err == nil && model.IsCarpoolSeatGroup(token.Group) && userCache.Group != token.Group {
+			var user *model.User
+			user, err = model.GetUserById(token.UserId, false)
+			if err == nil {
+				userCache = user.ToBaseUser()
+			}
+		}
 		if err != nil {
 			common.SysLog(fmt.Sprintf("TokenAuth GetUserCache error for user %d: %v", token.UserId, err))
 			abortWithOpenAiMessage(c, http.StatusInternalServerError,
@@ -400,6 +423,33 @@ func TokenAuth() func(c *gin.Context) {
 
 		err = SetupContextForToken(c, token, parts...)
 		if err != nil {
+			return
+		}
+		c.Next()
+	}
+}
+
+func abortSeatTransferRequest(c *gin.Context) {
+	c.Header("Retry-After", "1")
+	abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "座位换车中，请稍后重试", types.ErrorCode("seat_transfer_pending"))
+}
+
+func SeatTransferUserAdmission() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !model.IsCarpoolSeatGroup(c.GetString("group")) {
+			c.Next()
+			return
+		}
+		userID := c.GetInt("id")
+		release := model.BeginSeatRelay(userID)
+		if release == nil {
+			abortSeatTransferRequest(c)
+			return
+		}
+		defer release()
+		pending, err := model.SeatTransferPending(userID)
+		if err != nil || pending {
+			abortSeatTransferRequest(c)
 			return
 		}
 		c.Next()

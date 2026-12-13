@@ -105,6 +105,9 @@ func AdminCreateToken(operation string, actor, actorRole, target int, fingerprin
 		if user.Role >= actorRole || user.Status != common.UserStatusEnabled {
 			return ErrAdminResourceConflict
 		}
+		if err := checkSeatTokenMutation(tx, &user); err != nil {
+			return err
+		}
 		if op.TokenID != 0 {
 			return tx.First(&token, op.TokenID).Error
 		}
@@ -157,6 +160,9 @@ func AdminRevokeTokenAs(target, id, actorRole int) error {
 		}
 		if user.Role >= actorRole || user.Status != common.UserStatusEnabled {
 			return ErrAdminResourceConflict
+		}
+		if err := checkSeatTokenMutation(tx, &user); err != nil {
+			return err
 		}
 		if err := tx.Unscoped().Where("id = ? AND user_id = ?", id, target).First(&token).Error; err != nil {
 			return err
@@ -224,6 +230,9 @@ func AdminCleanupOperation(operation string, actor, actorRole int) error {
 					return err
 				}
 			} else if op.Kind == "token" {
+				if err := checkSeatTokenMutation(tx, &user); err != nil {
+					return err
+				}
 				if err := tx.Where("id = ? AND user_id = ?", op.TokenID, op.TargetID).Delete(&Token{}).Error; err != nil {
 					return err
 				}

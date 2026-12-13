@@ -139,6 +139,7 @@ func SetApiRouter(router *gin.Engine) {
 				adminRoute.GET("/:id/tokens", controller.AdminListUserTokens)
 				adminRoute.POST("/:id/tokens/:token_id/key", middleware.DisableCache(), controller.AdminGetUserTokenKey)
 				adminRoute.DELETE("/:id/tokens/:token_id", controller.AdminDeleteUserToken)
+				adminRoute.POST("/:id/seat-transfer", middleware.DisableCache(), controller.AdminSeatTransfer)
 				adminRoute.POST("/:id/quota/clamp", middleware.DisableCache(), controller.AdminClampUserQuota)
 				adminRoute.POST("/:id/quota/reset", middleware.DisableCache(), controller.AdminResetUserQuota)
 				adminRoute.DELETE("/:id/quota/reset/:operation", middleware.DisableCache(), controller.AdminCancelUserQuotaReset)
@@ -277,10 +278,10 @@ func SetApiRouter(router *gin.Engine) {
 			tokenRoute.GET("/:id", controller.GetToken)
 			tokenRoute.GET("/:id/codex-config", middleware.DisableCache(), controller.GetTokenCodexConfig)
 			tokenRoute.POST("/:id/key", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKey)
-			tokenRoute.POST("/", controller.AddToken)
-			tokenRoute.PUT("/", controller.UpdateToken)
-			tokenRoute.DELETE("/:id", controller.DeleteToken)
-			tokenRoute.POST("/batch", controller.DeleteTokenBatch)
+			tokenRoute.POST("/", middleware.SeatTransferUserAdmission(), controller.AddToken)
+			tokenRoute.PUT("/", middleware.SeatTransferUserAdmission(), controller.UpdateToken)
+			tokenRoute.DELETE("/:id", middleware.SeatTransferUserAdmission(), controller.DeleteToken)
+			tokenRoute.POST("/batch", middleware.SeatTransferUserAdmission(), controller.DeleteTokenBatch)
 			tokenRoute.POST("/batch/keys", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKeysBatch)
 		}
 
