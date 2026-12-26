@@ -336,6 +336,5 @@ func FixAbility() (int, int, error) {
 			}
 		}
 	}
-	InitChannelCache()
 	return successCount, failCount, nil
 }

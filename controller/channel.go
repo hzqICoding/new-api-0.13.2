@@ -225,13 +225,22 @@ func FetchUpstreamModels(c *gin.Context) {
 	})
 }
 
+// The mutation already committed. Keep its success and data so a transient
+// cache failure does not invite a second write (for example, another clone).
+func respondAfterChannelChange(c *gin.Context, result gin.H) {
+	if err := model.InitChannelCache(); err != nil {
+		result["message"] = "渠道变更已保存，缓存刷新失败，系统将在下一轮重试"
+	}
+	c.JSON(http.StatusOK, result)
+}
+
 func FixChannelsAbilities(c *gin.Context) {
 	success, fails, err := model.FixAbility()
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
+	respondAfterChannelChange(c, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
@@ -653,7 +662,7 @@ func AddChannel(c *gin.Context) {
 		return
 	}
 	service.ResetProxyClientCache()
-	c.JSON(http.StatusOK, gin.H{
+	respondAfterChannelChange(c, gin.H{
 		"success": true,
 		"message": "",
 	})
@@ -668,8 +677,7 @@ func DeleteChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	model.InitChannelCache()
-	c.JSON(http.StatusOK, gin.H{
+	respondAfterChannelChange(c, gin.H{
 		"success": true,
 		"message": "",
 	})
@@ -682,8 +690,7 @@ func DeleteDisabledChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	model.InitChannelCache()
-	c.JSON(http.StatusOK, gin.H{
+	respondAfterChannelChange(c, gin.H{
 		"success": true,
 		"message": "",
 		"data":    rows,
@@ -718,8 +725,7 @@ func DisableTagChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	model.InitChannelCache()
-	c.JSON(http.StatusOK, gin.H{
+	respondAfterChannelChange(c, gin.H{
 		"success": true,
 		"message": "",
 	})
@@ -741,8 +747,7 @@ func EnableTagChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	model.InitChannelCache()
-	c.JSON(http.StatusOK, gin.H{
+	respondAfterChannelChange(c, gin.H{
 		"success": true,
 		"message": "",
 	})
@@ -793,8 +798,7 @@ func EditTagChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	model.InitChannelCache()
-	c.JSON(http.StatusOK, gin.H{
+	respondAfterChannelChange(c, gin.H{
 		"success": true,
 		"message": "",
 	})
@@ -821,8 +825,7 @@ func DeleteChannelBatch(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	model.InitChannelCache()
-	c.JSON(http.StatusOK, gin.H{
+	respondAfterChannelChange(c, gin.H{
 		"success": true,
 		"message": "",
 		"data":    len(channelBatch.Ids),
@@ -955,11 +958,10 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	model.InitChannelCache()
 	service.ResetProxyClientCache()
 	channel.Key = ""
 	clearChannelInfo(&channel.Channel)
-	c.JSON(http.StatusOK, gin.H{
+	respondAfterChannelChange(c, gin.H{
 		"success": true,
 		"message": "",
 		"data":    channel,
@@ -1102,8 +1104,7 @@ func BatchSetChannelTag(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	model.InitChannelCache()
-	c.JSON(http.StatusOK, gin.H{
+	respondAfterChannelChange(c, gin.H{
 		"success": true,
 		"message": "",
 		"data":    len(channelBatch.Ids),
@@ -1199,9 +1200,8 @@ func CopyChannel(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "复制渠道失败，请稍后重试"})
 		return
 	}
-	model.InitChannelCache()
 	// success
-	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"id": clone.Id}})
+	respondAfterChannelChange(c, gin.H{"success": true, "message": "", "data": gin.H{"id": clone.Id}})
 }
 
 // MultiKeyManageRequest represents the request for multi-key management operations
@@ -1416,8 +1416,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		model.InitChannelCache()
-		c.JSON(http.StatusOK, gin.H{
+		respondAfterChannelChange(c, gin.H{
 			"success": true,
 			"message": "密钥已禁用",
 		})
@@ -1458,8 +1457,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		model.InitChannelCache()
-		c.JSON(http.StatusOK, gin.H{
+		respondAfterChannelChange(c, gin.H{
 			"success": true,
 			"message": "密钥已启用",
 		})
@@ -1482,8 +1480,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		model.InitChannelCache()
-		c.JSON(http.StatusOK, gin.H{
+		respondAfterChannelChange(c, gin.H{
 			"success": true,
 			"message": fmt.Sprintf("已启用 %d 个密钥", enabledCount),
 		})
@@ -1529,8 +1526,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		model.InitChannelCache()
-		c.JSON(http.StatusOK, gin.H{
+		respondAfterChannelChange(c, gin.H{
 			"success": true,
 			"message": fmt.Sprintf("已禁用 %d 个密钥", disabledCount),
 		})
@@ -1609,8 +1605,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		model.InitChannelCache()
-		c.JSON(http.StatusOK, gin.H{
+		respondAfterChannelChange(c, gin.H{
 			"success": true,
 			"message": "密钥已删除",
 		})
@@ -1677,8 +1672,7 @@ func ManageMultiKeys(c *gin.Context) {
 			return
 		}
 
-		model.InitChannelCache()
-		c.JSON(http.StatusOK, gin.H{
+		respondAfterChannelChange(c, gin.H{
 			"success": true,
 			"message": fmt.Sprintf("已删除 %d 个自动禁用的密钥", deletedCount),
 			"data":    deletedCount,

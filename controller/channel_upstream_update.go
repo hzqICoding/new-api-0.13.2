@@ -407,16 +407,7 @@ func checkAndPersistChannelUpstreamModelUpdates(
 }
 
 func refreshChannelRuntimeCache() {
-	if common.MemoryCacheEnabled {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					common.SysLog(fmt.Sprintf("InitChannelCache panic: %v", r))
-				}
-			}()
-			model.InitChannelCache()
-		}()
-	}
+	_ = model.InitChannelCache()
 	service.ResetProxyClientCache()
 }
 

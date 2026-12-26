@@ -218,17 +218,6 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 		if err != nil {
 			return "", 0, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 		}
-		//println("before polling index:", channel.ChannelInfo.MultiKeyPollingIndex)
-		defer func() {
-			if common.DebugEnabled {
-				println(fmt.Sprintf("channel %d polling index: %d", channel.Id, channel.ChannelInfo.MultiKeyPollingIndex))
-			}
-			if !common.MemoryCacheEnabled {
-				_ = channel.SaveChannelInfo()
-			} else {
-				// CacheUpdateChannel(channel)
-			}
-		}()
 		// Start from the saved polling index and look for the next enabled key
 		start := channelInfo.MultiKeyPollingIndex
 		if start < 0 || start >= len(keys) {
@@ -238,7 +227,13 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 			idx := (start + i) % len(keys)
 			if getStatus(idx) == common.ChannelStatusEnabled {
 				// update polling index for next call (point to the next position)
-				channel.ChannelInfo.MultiKeyPollingIndex = (idx + 1) % len(keys)
+				next := (idx + 1) % len(keys)
+				if common.MemoryCacheEnabled {
+					updateChannelPollingCursor(channel, next)
+				} else {
+					channel.ChannelInfo.MultiKeyPollingIndex = next
+					_ = channel.SaveChannelInfo()
+				}
 				return keys[idx], idx, nil
 			}
 		}
@@ -455,7 +450,11 @@ func BatchDeleteChannels(ids []int) error {
 			return err
 		}
 	}
-	return tx.Commit().Error
+	if err := tx.Commit().Error; err != nil {
+		return err
+	}
+	cacheRemoveChannels(ids, true)
+	return nil
 }
 
 func (channel *Channel) GetPriority() int64 {
@@ -551,7 +550,10 @@ func (channel *Channel) Update() error {
 	if err != nil {
 		return err
 	}
-	DB.Model(channel).First(channel, "id = ?", channel.Id)
+	cacheChannelEdit(channel)
+	if err := DB.Model(channel).First(channel, "id = ?", channel.Id).Error; err != nil {
+		return err
+	}
 	err = channel.UpdateAbilities(nil)
 	return err
 }
@@ -582,6 +584,7 @@ func (channel *Channel) Delete() error {
 	if err != nil {
 		return err
 	}
+	cacheRemoveChannels([]int{channel.Id}, true)
 	err = channel.DeleteAbilities()
 	return err
 }
@@ -665,24 +668,21 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		channelStatusLock.Lock()
 		defer channelStatusLock.Unlock()
 
-		channelCache, _ := CacheGetChannel(channelId)
-		if channelCache == nil {
+		cached, _ := CacheGetChannel(channelId)
+		if cached == nil {
 			return false
 		}
-		if channelCache.ChannelInfo.IsMultiKey {
-			// Use per-channel lock to prevent concurrent map read/write with GetNextEnabledKey
-			pollingLock := GetChannelPollingLock(channelId)
-			pollingLock.Lock()
-			// 如果是多Key模式，更新缓存中的状态
-			handlerMultiKeyUpdate(channelCache, usingKey, status, reason)
-			pollingLock.Unlock()
-			//CacheUpdateChannel(channelCache)
-			//return true
+		if !cached.ChannelInfo.IsMultiKey && cached.Status == status {
+			return false
+		}
+		setChannelStatusPending(true)
+		defer setChannelStatusPending(false)
+		if cached.ChannelInfo.IsMultiKey {
+			updateCachedChannel(channelId, func(ch *Channel) {
+				ch.ChannelInfo = cloneChannelInfo(ch.ChannelInfo)
+				handlerMultiKeyUpdate(ch, usingKey, status, reason)
+			})
 		} else {
-			// 如果缓存渠道存在，且状态已是目标状态，直接返回
-			if channelCache.Status == status {
-				return false
-			}
 			CacheUpdateChannelStatus(channelId, status)
 		}
 	}
@@ -706,11 +706,8 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 
 		if channel.ChannelInfo.IsMultiKey {
 			beforeStatus := channel.Status
-			// Protect map writes with the same per-channel lock used by readers
-			pollingLock := GetChannelPollingLock(channelId)
-			pollingLock.Lock()
+			// This row is private to the database read, never shared with cache readers.
 			handlerMultiKeyUpdate(channel, usingKey, status, reason)
-			pollingLock.Unlock()
 			if beforeStatus != channel.Status {
 				shouldUpdateAbilities = true
 			}
@@ -741,11 +738,24 @@ func EnableChannelByTag(tag string) error {
 }
 
 func DisableChannelByTag(tag string) error {
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusManuallyDisabled).Error
-	if err != nil {
-		return err
+	var ids []int
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&Channel{}).Where("tag = ?", tag).Pluck("id", &ids).Error; err != nil || len(ids) == 0 {
+			return err
+		}
+		for _, chunk := range lo.Chunk(ids, 200) {
+			if err := tx.Model(&Channel{}).Where("id IN ?", chunk).Update("status", common.ChannelStatusManuallyDisabled).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&Ability{}).Where("channel_id IN ?", chunk).Update("enabled", false).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		cacheRemoveChannels(ids, false)
 	}
-	err = UpdateAbilityStatusByTag(tag, false)
 	return err
 }
 
