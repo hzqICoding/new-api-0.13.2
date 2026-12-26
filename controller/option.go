@@ -122,6 +122,12 @@ func UpdateOption(c *gin.Context) {
 		})
 		return
 	}
+	if option.Key == "SensitiveWords" {
+		if _, ok := option.Value.(string); !ok {
+			common.ApiErrorMsg(c, "invalid policy text")
+			return
+		}
+	}
 	switch option.Value.(type) {
 	case bool:
 		option.Value = common.Interface2String(option.Value.(bool))

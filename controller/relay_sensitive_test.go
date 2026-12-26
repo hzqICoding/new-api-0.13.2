@@ -8,19 +8,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
 
 func TestRelaySensitiveWordsResponse(t *testing.T) {
-	oldEnabled, oldPrompt, oldWords := setting.CheckSensitiveEnabled, setting.CheckSensitiveOnPromptEnabled, setting.SensitiveWords
-	t.Cleanup(func() {
-		setting.CheckSensitiveEnabled, setting.CheckSensitiveOnPromptEnabled, setting.SensitiveWords = oldEnabled, oldPrompt, oldWords
-	})
-	setting.CheckSensitiveEnabled, setting.CheckSensitiveOnPromptEnabled = true, true
-	setting.SensitiveWords = []string{"test_sensitive"}
-
+	setupPromptTestDB(t, "test_sensitive")
 	for _, tc := range []struct {
 		name, path, body string
 		format           types.RelayFormat
@@ -37,7 +30,7 @@ func TestRelaySensitiveWordsResponse(t *testing.T) {
 			c.Request.Header.Set("Content-Type", "application/json")
 			Relay(c, tc.format)
 			if w.Code != http.StatusBadRequest {
-				t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+				t.Fatalf("expected 400, got %d", w.Code)
 			}
 			var result struct {
 				Error struct {
@@ -48,9 +41,9 @@ func TestRelaySensitiveWordsResponse(t *testing.T) {
 			if err := common.Unmarshal(w.Body.Bytes(), &result); err != nil {
 				t.Fatal(err)
 			}
-			want := "请求包含敏感词「test_sensitive」，已被拦截。请删除或替换当前消息及历史对话中的相关内容后重试。如仍有问题，请联系管理员。"
+			want := promptBlockedMessage
 			if !strings.HasPrefix(result.Error.Message, want) {
-				t.Fatalf("unexpected message: %s", result.Error.Message)
+				t.Fatal("expected generic refusal")
 			}
 			if tc.format != types.RelayFormatClaude && result.Error.Code != "sensitive_words_detected" {
 				t.Fatalf("unexpected error code: %s", result.Error.Code)
@@ -60,12 +53,9 @@ func TestRelaySensitiveWordsResponse(t *testing.T) {
 }
 
 func TestRelaySensitiveWordsAllowsCleanRequest(t *testing.T) {
-	oldEnabled, oldPrompt, oldWords, oldCount := setting.CheckSensitiveEnabled, setting.CheckSensitiveOnPromptEnabled, setting.SensitiveWords, constant.CountToken
-	t.Cleanup(func() {
-		setting.CheckSensitiveEnabled, setting.CheckSensitiveOnPromptEnabled, setting.SensitiveWords, constant.CountToken = oldEnabled, oldPrompt, oldWords, oldCount
-	})
-	setting.CheckSensitiveEnabled, setting.CheckSensitiveOnPromptEnabled = true, true
-	setting.SensitiveWords = []string{"test_sensitive"}
+	setupPromptTestDB(t, "test_sensitive")
+	oldCount := constant.CountToken
+	t.Cleanup(func() { constant.CountToken = oldCount })
 	constant.CountToken = false
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -83,6 +73,6 @@ func TestRelaySensitiveWordsAllowsCleanRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	if result.Error.Code != string(types.ErrorCodeModelPriceError) {
-		t.Fatalf("clean request did not reach pricing: %s", w.Body.String())
+		t.Fatal("unexpected error response")
 	}
 }

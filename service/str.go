@@ -2,11 +2,9 @@ package service
 
 import (
 	"bytes"
-	"fmt"
-	"hash/fnv"
-	"sort"
+	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 
 	goahocorasick "github.com/anknown/ahocorasick"
 )
@@ -64,55 +62,28 @@ func InitAc(dict []string) *goahocorasick.Machine {
 	m := new(goahocorasick.Machine)
 	runes := readRunes(dict)
 	if err := m.Build(runes); err != nil {
-		fmt.Println(err)
 		return nil
 	}
 	return m
 }
 
-var acCache sync.Map
-
-func acKey(dict []string) string {
-	if len(dict) == 0 {
-		return ""
-	}
-	normalized := make([]string, 0, len(dict))
-	for _, w := range dict {
-		w = strings.ToLower(strings.TrimSpace(w))
-		if w != "" {
-			normalized = append(normalized, w)
-		}
-	}
-	if len(normalized) == 0 {
-		return ""
-	}
-	sort.Strings(normalized)
-	hasher := fnv.New64a()
-	for _, w := range normalized {
-		hasher.Write([]byte{0})
-		hasher.Write([]byte(w))
-	}
-	return fmt.Sprintf("%x", hasher.Sum64())
+// Channel auto-disable uses literal substrings, independently of the prompt
+// policy and its syntax. Retain just the last dictionary instead of a cache
+// entry for every options revision.
+type channelDictionary struct {
+	words   []string
+	matcher *goahocorasick.Machine
 }
 
+var lastChannelDictionary atomic.Pointer[channelDictionary]
+
 func getOrBuildAC(dict []string) *goahocorasick.Machine {
-	key := acKey(dict)
-	if key == "" {
-		return nil
-	}
-	if v, ok := acCache.Load(key); ok {
-		if m, ok2 := v.(*goahocorasick.Machine); ok2 {
-			return m
-		}
+	if cached := lastChannelDictionary.Load(); cached != nil && slices.Equal(cached.words, dict) {
+		return cached.matcher
 	}
 	m := InitAc(dict)
-	if m == nil {
-		return nil
-	}
-	if actual, loaded := acCache.LoadOrStore(key, m); loaded {
-		if cached, ok := actual.(*goahocorasick.Machine); ok {
-			return cached
-		}
+	if m != nil {
+		lastChannelDictionary.Store(&channelDictionary{words: slices.Clone(dict), matcher: m})
 	}
 	return m
 }
@@ -123,7 +94,9 @@ func readRunes(dict []string) [][]rune {
 	for _, word := range dict {
 		word = strings.ToLower(word)
 		l := bytes.TrimSpace([]byte(word))
-		runes = append(runes, bytes.Runes(l))
+		if len(l) > 0 {
+			runes = append(runes, bytes.Runes(l))
+		}
 	}
 
 	return runes

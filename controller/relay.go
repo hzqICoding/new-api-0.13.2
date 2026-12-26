@@ -21,7 +21,6 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 
@@ -67,6 +66,7 @@ func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
+	policy := model.CurrentSensitivePolicy()
 	requestId := c.GetString(common.RequestIdKey)
 	//group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
@@ -88,8 +88,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
-			logger.LogError(c, fmt.Sprintf("relay error: %s", newAPIError.Error()))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			// Policy failures already emitted a structured event. Never repeat a
+			// diagnostic (or an accidental underlying error) in logs or responses.
+			switch newAPIError.GetErrorCode() {
+			case types.ErrorCodeSensitiveWordsDetected:
+				newAPIError.SetMessage(common.MessageWithRequestId(promptBlockedMessage, requestId))
+			case types.ErrorCodeSensitiveUnavailable:
+				newAPIError.SetMessage(common.MessageWithRequestId(promptUnavailableMessage, requestId))
+			default:
+				logger.LogError(c, fmt.Sprintf("relay error: %s", newAPIError.Error()))
+				newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
 				helper.WssError(c, ws, newAPIError.ToOpenAIError())
@@ -123,7 +132,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
-	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
+	needSensitiveCheck := policy.ShouldCheckPrompt()
+	if needSensitiveCheck {
+		if newAPIError = checkPromptPolicy(c, policy, request); newAPIError != nil {
+			return
+		}
+	}
 	needCountToken := constant.CountToken
 	// Avoid building huge CombineText (strings.Join) when token counting and sensitive check are both disabled.
 	var meta *types.TokenCountMeta
@@ -131,20 +145,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		meta = request.GetTokenCountMeta()
 	} else {
 		meta = fastTokenCountMetaForPricing(request)
-	}
-
-	if needSensitiveCheck && meta != nil {
-		contains, words := service.CheckSensitiveText(meta.CombineText)
-		if contains {
-			logger.LogWarn(c, fmt.Sprintf("user sensitive words detected: %s", strings.Join(words, ", ")))
-			newAPIError = types.NewErrorWithStatusCode(
-				fmt.Errorf("请求包含敏感词「%s」，已被拦截。请删除或替换当前消息及历史对话中的相关内容后重试。如仍有问题，请联系管理员。", strings.Join(words, "、")),
-				types.ErrorCodeSensitiveWordsDetected,
-				http.StatusBadRequest,
-				types.ErrOptionWithSkipRetry(),
-			)
-			return
-		}
 	}
 
 	tokens, err := service.EstimateRequestToken(c, meta, relayInfo)

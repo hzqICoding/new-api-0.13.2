@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -52,7 +54,8 @@ func TestResponsesReasoningEffortRelayAndConsumptionLog(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.Log{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.Log{}, &model.Option{}))
+	model.SyncOptionsOnce()
 	common.RedisEnabled, common.MemoryCacheEnabled = false, false
 	common.LogConsumeEnabled, common.DataExportEnabled, constant.CountToken = true, false, false
 
@@ -108,6 +111,88 @@ func TestResponsesReasoningEffortRelayAndConsumptionLog(t *testing.T) {
 
 	router := gin.New()
 	SetRelayRouter(router)
+	t.Run("sensitive before charge and transport", func(t *testing.T) {
+		previous := model.CurrentSensitivePolicy()
+		require.NoError(t, model.UpdateOption("SensitiveWords", "sentinel_112_block"))
+		t.Cleanup(func() {
+			require.NoError(t, model.UpdateOption("SensitiveWords", previous.RawText))
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-6.3-astra":0,"gpt-6.3-astra-openai-compact":0,"relay-test-persistent":0}`))
+		})
+		// Use nonzero prices. Even a transient debit followed by a refund
+		// would be detectable by the SQLite triggers below.
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-6.3-astra":0.01,"gpt-6.3-astra-openai-compact":0.01}`))
+		require.NoError(t, db.Exec("CREATE TABLE attempted_charges(n INTEGER)").Error)
+		t.Cleanup(func() {
+			for _, stmt := range []string{"DROP TRIGGER IF EXISTS watch_wallet", "DROP TRIGGER IF EXISTS watch_key", "DROP TABLE IF EXISTS attempted_charges"} {
+				require.NoError(t, db.Exec(stmt).Error)
+			}
+		})
+		for _, sql := range []string{
+			"CREATE TRIGGER watch_wallet AFTER UPDATE OF quota ON users BEGIN INSERT INTO attempted_charges VALUES(1); END",
+			"CREATE TRIGGER watch_key AFTER UPDATE OF remain_quota ON tokens BEGIN INSERT INTO attempted_charges VALUES(1); END",
+		} {
+			require.NoError(t, db.Exec(sql).Error)
+		}
+		for _, tc := range []struct{ path, body string }{
+			{"/v1/chat/completions", `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"sentinel_112_block"}]}`},
+			{"/v1/responses", `{"model":"gpt-6.3-astra","input":"sentinel_112_block"}`},
+			{"/v1/responses/compact", `{"model":"gpt-6.3-astra","input":"sentinel_112_block"}`},
+			{"/v1/messages", `{"model":"gpt-6.3-astra","max_tokens":16,"messages":[{"role":"user","content":"sentinel_112_block"}]}`},
+		} {
+			request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Authorization", "Bearer sk-"+tokenKey)
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "请求包含敏感内容") || strings.Contains(response.Body.String(), "sentinel_112_block") {
+				t.Fatalf("%s failed to block generically: status=%d", tc.path, response.Code)
+			}
+		}
+		require.Len(t, received, 0)
+		var charges int64
+		require.NoError(t, db.Table("attempted_charges").Count(&charges).Error)
+		require.Zero(t, charges)
+		require.NoError(t, db.Model(&model.Log{}).Where("type = ?", model.LogTypeConsume).Count(&charges).Error)
+		require.Zero(t, charges)
+	})
+	t.Run("sensitive successful requests stay private", func(t *testing.T) {
+		previous := model.CurrentSensitivePolicy()
+		require.NoError(t, model.UpdateOption("SensitiveWords", "sentinel_112_block"))
+		t.Cleanup(func() { require.NoError(t, model.UpdateOption("SensitiveWords", previous.RawText)) })
+		var audit promptAuditSink
+		common.LogWriterMu.Lock()
+		out, errOut := gin.DefaultWriter, gin.DefaultErrorWriter
+		gin.DefaultWriter, gin.DefaultErrorWriter = &audit, &audit
+		common.LogWriterMu.Unlock()
+		t.Cleanup(func() {
+			common.LogWriterMu.Lock()
+			gin.DefaultWriter, gin.DefaultErrorWriter = out, errOut
+			common.LogWriterMu.Unlock()
+		})
+		for _, input := range []string{"private_112_marker", "private_112_marker。禁止使用 sentinel_112_block。"} {
+			r := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","input":"`+input+`"}`))
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Authorization", "Bearer sk-"+tokenKey)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, r)
+			if rec.Code != 200 || strings.Contains(rec.Body.String(), "private_112_marker") || strings.Contains(rec.Body.String(), "sentinel_112_block") {
+				t.Fatalf("invalid local success status=%d", rec.Code)
+			}
+			select {
+			case forwarded := <-received:
+				if gjson.GetBytes(forwarded.body, "input").String() != input {
+					t.Fatal("allowed text changed in transit")
+				}
+			default:
+				t.Fatal("local upstream missing")
+			}
+		}
+		audit.mu.Lock()
+		defer audit.mu.Unlock()
+		if strings.Contains(audit.b.String(), "private_112_marker") || strings.Contains(audit.b.String(), "sentinel_112_block") || !strings.Contains(audit.b.String(), "sensitive_exempted") {
+			t.Fatal("unsafe or absent success audit")
+		}
+	})
 	for _, tc := range []struct {
 		name, path, body, upstreamPath, upstreamModel, effortPath, effort, loggedEffort string
 		passThrough, chatViaResponses                                                   bool
@@ -221,4 +306,15 @@ func TestResponsesReasoningEffortRelayAndConsumptionLog(t *testing.T) {
 		router.ServeHTTP(response, request)
 		require.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
 	}
+}
+
+type promptAuditSink struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (w *promptAuditSink) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
 }
