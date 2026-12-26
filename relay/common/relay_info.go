@@ -115,6 +115,7 @@ type RelayInfo struct {
 	IsFirstRequest         bool
 	AudioUsage             bool
 	ReasoningEffort        string
+	CodexPersistentRequest bool
 	CodexUltra             *bool // Trusted local Codex HTTP response metadata; nil means unknown.
 	UserSetting            dto.UserSetting
 	UserEmail              string
@@ -185,6 +186,10 @@ type RelayInfo struct {
 }
 
 func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
+	if info.CodexPersistentRequest {
+		info.CodexPersistentRequest = false
+		info.ReasoningEffort = ""
+	}
 	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
 	paramOverride := common.GetContextKeyStringMap(c, constant.ContextKeyChannelParamOverride)
 	headerOverride := common.GetContextKeyStringMap(c, constant.ContextKeyChannelHeaderOverride)

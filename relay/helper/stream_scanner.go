@@ -237,6 +237,17 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 			ticker.Reset(streamingTimeout)
 			data := scanner.Text()
+			if info.CodexPersistentRequest && data == ": keepalive" {
+				writeMutex.Lock()
+				err := PingData(c)
+				writeMutex.Unlock()
+				if err != nil {
+					logger.LogError(c, "SSE ping data error: "+err.Error())
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
+					return
+				}
+				continue
+			}
 			if common.DebugEnabled {
 				println(data)
 			}
