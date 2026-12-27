@@ -183,6 +183,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest)
 	}
 	info.PriceData = priceData
+	if err := service.RequireSeatWalletPrice(info); err != nil {
+		return nil, service.TaskErrorFromAPIError(err)
+	}
 
 	// 5. 计费估算：让适配器根据用户请求提供 OtherRatios（时长、分辨率等）
 	//    必须在 ModelPriceHelperPerCall 之后调用（它会重建 PriceData）。
@@ -203,6 +206,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 
 	// 7. 预扣费（仅首次 — 重试时 info.Billing 已存在，跳过）
+	if info.Billing == nil && info.PriceData.FreeModel {
+		if err := service.CheckPreviousSeatPayment(c, info); err != nil {
+			return nil, service.TaskErrorFromAPIError(err)
+		}
+	}
 	if info.Billing == nil && !info.PriceData.FreeModel {
 		info.ForcePreConsume = true
 		if apiErr := service.PreConsumeBilling(c, info.PriceData.Quota, info); apiErr != nil {
@@ -217,9 +225,18 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 
 	// 9. 发送请求
+	if err := service.WalletDispatch(info, info.ChannelId); err != nil {
+		return nil, service.TaskErrorWrapperLocal(err, "wallet_unavailable", http.StatusServiceUnavailable)
+	}
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
 		return nil, service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
+	}
+	if resp != nil {
+		if err := service.WalletResponse(info, resp.StatusCode); err != nil {
+			_ = resp.Body.Close()
+			return nil, service.TaskErrorWrapperLocal(err, "wallet_unavailable", http.StatusServiceUnavailable)
+		}
 	}
 	if resp != nil && resp.StatusCode != http.StatusOK {
 		responseBody, _ := io.ReadAll(resp.Body)

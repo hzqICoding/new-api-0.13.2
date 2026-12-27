@@ -246,6 +246,9 @@ func prepareSeatTransfer(tx *gorm.DB, user *User, in SeatTransferInput, pending 
 	if user.Group != in.SourceGroup || !common.IsMasterNode {
 		return nil, ErrAdminResourceConflict
 	}
+	if err := guardWalletMutation(tx, user); err != nil {
+		return nil, err
+	}
 	var current SeatTransferOperation
 	err := tx.Where("user_id = ? AND state = ?", user.Id, seatTransferPrepared).Take(&current).Error
 	if err == nil {

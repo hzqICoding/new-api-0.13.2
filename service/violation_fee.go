@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -123,13 +124,15 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 		return false
 	}
 
-	if err := PostConsumeQuota(relayInfo, feeQuota, 0, true); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("failed to charge violation fee: %s", err.Error()))
-		return false
-	}
+	if durableSession(relayInfo) == nil {
+		if err := PostConsumeQuota(relayInfo, feeQuota, 0, true); err != nil {
+			logger.LogError(ctx, fmt.Sprintf("failed to charge violation fee: %s", err.Error()))
+			return false
+		}
 
-	model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, feeQuota)
-	model.UpdateChannelUsedQuota(relayInfo.ChannelId, feeQuota)
+		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, feeQuota)
+		model.UpdateChannelUsedQuota(relayInfo.ChannelId, feeQuota)
+	}
 
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
 	tokenName := ctx.GetString("token_name")
@@ -148,6 +151,14 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 	}
 	relayInfo.PriceData.GroupRatioInfo.AddCarpoolLogFields(other)
 
+	if s := durableSession(relayInfo); s != nil {
+		entry := model.Log{Content: "Violation fee charged", ModelName: relayInfo.OriginModelName, Other: common.MapToJsonStr(other), TokenName: tokenName}
+		if err := model.AdjustSeatWallet(context.Background(), s.wallet.id, "violation", "", feeQuota, entry); err != nil {
+			logger.LogError(ctx, "seat_wallet event=violation_fee_pending")
+			return false
+		}
+		return true
+	}
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
 		ChannelId:      relayInfo.ChannelId,
 		ModelName:      relayInfo.OriginModelName,

@@ -218,11 +218,19 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	requestURL := getMjRequestPath(c.Request.URL.String())
 	baseURL := c.GetString("base_url")
 	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
+	defer service.FinishSeatWallet(c, info)
+	if err := service.BeginMidjourneyWallet(c, info, priceData); err != nil {
+		return service.MidjourneyErrorWrapper(constant.MjRequestError, "wallet_not_admitted")
+	}
 	mjResp, _, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	if err != nil {
 		return &mjResp.Response
 	}
 	defer func() {
+		if service.DurableWalletID(info) != "" {
+			return
+		}
+
 		if mjResp.StatusCode == 200 && mjResp.Response.Code == 1 {
 			err := service.PostConsumeQuota(info, priceData.Quota, 0, true)
 			if err != nil {
@@ -266,7 +274,24 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		ChannelId:   c.GetInt("channel_id"),
 		Quota:       priceData.Quota,
 	}
-	err = midjourneyTask.Insert()
+	if service.DurableWalletID(info) != "" {
+		status := mjResp.StatusCode
+		if status == http.StatusOK && mjResp.Response.Code != 1 {
+			status = http.StatusBadRequest
+		}
+		if err = service.WalletResponse(info, status); err != nil {
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "wallet_review")
+		}
+		if status == http.StatusOK {
+			params := model.RecordConsumeLogParams{ChannelId: info.ChannelId, ModelName: modelName, TokenName: c.GetString("token_name"), Quota: priceData.Quota, Content: "Midjourney", Other: service.GenerateMjOtherInfo(info, priceData)}
+			err = service.FinalizeMidjourneyWallet(c, info, midjourneyTask, params)
+		} else {
+			midjourneyTask.Quota = 0
+			err = midjourneyTask.Insert()
+		}
+	} else {
+		err = midjourneyTask.Insert()
+	}
 	if err != nil {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "insert_midjourney_task_failed")
 	}
@@ -523,6 +548,12 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 
+	defer service.FinishSeatWallet(c, relayInfo)
+	if consumeQuota {
+		if err := service.BeginMidjourneyWallet(c, relayInfo, priceData); err != nil {
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "wallet_not_admitted")
+		}
+	}
 	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	if err != nil {
 		return &midjResponseWithStatus.Response
@@ -530,6 +561,10 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	midjResponse := &midjResponseWithStatus.Response
 
 	defer func() {
+		if service.DurableWalletID(relayInfo) != "" {
+			return
+		}
+
 		if consumeQuota && midjResponseWithStatus.StatusCode == 200 {
 			err := service.PostConsumeQuota(relayInfo, priceData.Quota, 0, true)
 			if err != nil {
@@ -622,7 +657,24 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		midjourneyTask.Progress = "100%"
 		midjourneyTask.Status = "SUCCESS"
 	}
-	err = midjourneyTask.Insert()
+	if service.DurableWalletID(relayInfo) != "" {
+		status := midjResponseWithStatus.StatusCode
+		if status == http.StatusOK && !consumeQuota {
+			status = http.StatusBadRequest
+		}
+		if err = service.WalletResponse(relayInfo, status); err != nil {
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "wallet_review")
+		}
+		if status == http.StatusOK {
+			params := model.RecordConsumeLogParams{ChannelId: relayInfo.ChannelId, ModelName: modelName, TokenName: c.GetString("token_name"), Quota: priceData.Quota, Content: "Midjourney", Other: service.GenerateMjOtherInfo(relayInfo, priceData)}
+			err = service.FinalizeMidjourneyWallet(c, relayInfo, midjourneyTask, params)
+		} else {
+			midjourneyTask.Quota = 0
+			err = midjourneyTask.Insert()
+		}
+	} else {
+		err = midjourneyTask.Insert()
+	}
 	if err != nil {
 		return &dto.MidjourneyResponse{
 			Code:        4,

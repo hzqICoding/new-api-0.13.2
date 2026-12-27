@@ -248,6 +248,7 @@ func updateSunoTasks(ctx context.Context, channelId int, taskIds []string, taskM
 			RefundTaskQuota(ctx, task, task.FailReason)
 		}
 		if responseItem.Status == model.TaskStatusSuccess {
+			durableTaskCorrection(ctx, task, task.Quota, "task_completed")
 			task.Progress = "100%"
 		}
 		task.Data = responseItem.Data
@@ -560,6 +561,7 @@ func truncateBase64(s string) string {
 func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo) {
 	// 0. 按次计费的任务不做差额结算
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
+		durableTaskCorrection(ctx, task, task.Quota, "per_call")
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 按次计费，跳过差额结算", task.TaskID))
 		return
 	}

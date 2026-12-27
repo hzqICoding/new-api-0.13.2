@@ -1011,6 +1011,13 @@ func getResponseToolCall(item *dto.GeminiPart) *dto.ToolCallResponse {
 	}
 }
 
+func geminiWalletUsage(metadata dto.GeminiUsageMetadata, info *relaycommon.RelayInfo) dto.Usage {
+	if metadata.PromptTokenCount+metadata.ToolUsePromptTokenCount <= 0 && info.GetEstimatePromptTokens() > 0 {
+		service.MarkWalletEstimate(info)
+	}
+	return buildUsageFromGeminiMetadata(metadata, info.GetEstimatePromptTokens())
+}
+
 func buildUsageFromGeminiMetadata(metadata dto.GeminiUsageMetadata, fallbackPromptTokens int) dto.Usage {
 	promptTokens := metadata.PromptTokenCount + metadata.ToolUsePromptTokenCount
 	if promptTokens <= 0 && fallbackPromptTokens > 0 {
@@ -1300,7 +1307,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 		// 更新使用量统计
 		if geminiResponse.UsageMetadata.TotalTokenCount != 0 {
-			mappedUsage := buildUsageFromGeminiMetadata(geminiResponse.UsageMetadata, info.GetEstimatePromptTokens())
+			mappedUsage := geminiWalletUsage(geminiResponse.UsageMetadata, info)
 			*usage = mappedUsage
 		}
 
@@ -1311,6 +1318,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 	if imageCount != 0 {
 		if usage.CompletionTokens == 0 {
+			service.MarkWalletEstimate(info)
 			usage.CompletionTokens = imageCount * 1400
 		}
 	}
@@ -1431,7 +1439,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 	if len(geminiResponse.Candidates) == 0 {
-		usage := buildUsageFromGeminiMetadata(geminiResponse.UsageMetadata, info.GetEstimatePromptTokens())
+		usage := geminiWalletUsage(geminiResponse.UsageMetadata, info)
 
 		var newAPIError *types.NewAPIError
 		if geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
@@ -1467,7 +1475,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	}
 	fullTextResponse := responseGeminiChat2OpenAI(c, &geminiResponse)
 	fullTextResponse.Model = info.UpstreamModelName
-	usage := buildUsageFromGeminiMetadata(geminiResponse.UsageMetadata, info.GetEstimatePromptTokens())
+	usage := geminiWalletUsage(geminiResponse.UsageMetadata, info)
 
 	fullTextResponse.Usage = usage
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/QuantumNous/new-api/service"
 	"io"
 	"time"
 
@@ -185,7 +186,9 @@ func updateVideoSingleTask(ctx context.Context, adaptor channel.TaskAdaptor, cha
 							preConsumedQuota := task.Quota
 							quotaDelta := actualQuota - preConsumedQuota
 
-							if quotaDelta > 0 {
+							if bc := task.PrivateData.BillingContext; bc != nil && bc.WalletOperationID != "" {
+								service.RecalculateTaskQuotaByTokens(ctx, task, taskResult.TotalTokens)
+							} else if quotaDelta > 0 {
 								// 需要补扣费
 								logger.LogInfo(ctx, fmt.Sprintf("视频任务 %s 预扣费后补扣费：%s（实际消耗：%s，预扣费：%s，tokens：%d）",
 									task.TaskID,
@@ -267,6 +270,10 @@ func updateVideoSingleTask(ctx context.Context, adaptor channel.TaskAdaptor, cha
 	}
 
 	if shouldRefund {
+		if bc := task.PrivateData.BillingContext; bc != nil && bc.WalletOperationID != "" {
+			service.RefundTaskQuota(ctx, task, task.FailReason)
+			return nil
+		}
 		// 任务失败且之前状态不是失败才退还额度，防止重复退还
 		if err := model.IncreaseUserQuota(task.UserId, quota, false); err != nil {
 			logger.LogWarn(ctx, "Failed to increase user quota: "+err.Error())

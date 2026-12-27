@@ -220,6 +220,9 @@ func AdminCleanupOperation(operation string, actor, actorRole int) error {
 				return ErrAdminResourceConflict
 			}
 			if op.Kind == "user" {
+				if err := guardWalletMutation(tx, &user); err != nil {
+					return err
+				}
 				if err := tx.Unscoped().Model(&user).Updates(map[string]interface{}{"quota": 0, "status": common.UserStatusDisabled}).Error; err != nil {
 					return err
 				}

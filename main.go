@@ -6,6 +6,7 @@ import (
 	"embed"
 	"fmt"
 	"github.com/QuantumNous/new-api/internal/admission"
+	"github.com/QuantumNous/new-api/internal/drainproof"
 	"log"
 	"net/http"
 	"os"
@@ -155,6 +156,14 @@ func main() {
 	defer stopAdmission()
 	admission.Start(admissionCtx)
 	server := gin.New()
+	server.Use(func(c *gin.Context) {
+		if !model.WriterLeaseReady() {
+			c.Header("Cache-Control", "no-store")
+			c.AbortWithStatusJSON(503, gin.H{"service": "new-api", "status": "not_ready", "reason": "writer_lease_expired"})
+			return
+		}
+		c.Next()
+	})
 	if err := middleware.ConfigureTrustedProxies(server, os.Getenv(middleware.TrustedProxiesEnv)); err != nil {
 		common.SysError("[ingress] event=proxy_config_invalid policy=direct_only")
 	} else if strings.TrimSpace(os.Getenv(middleware.TrustedProxiesEnv)) == "" {
@@ -206,7 +215,11 @@ func main() {
 	// Log startup success message
 	common.LogStartupSuccess(startTime, port)
 
-	err = server.Run(":" + port)
+	if path := os.Getenv("NEWAPI_DRAIN_PROOF_FILE"); path != "" {
+		err = drainproof.Serve(path, ":"+port, server.Handler(), func() { common.SysError("[ingress] event=drain_proof_failed") })
+	} else {
+		err = server.Run(":" + port)
+	}
 	if err != nil {
 		common.FatalLog("failed to start HTTP server: " + err.Error())
 	}

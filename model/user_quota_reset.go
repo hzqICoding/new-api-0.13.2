@@ -69,6 +69,9 @@ func ApplyAdminQuotaReset(in AdminQuotaResetInput) (result AdminQuotaResetResult
 		return result, ErrAdminResourceConflict
 	}
 	err = DB.Transaction(func(tx *gorm.DB) error {
+		if err := AssertWriterLease(tx); err != nil {
+			return err
+		}
 		op, err := lockQuotaResetOperation(tx, in.OperationID, in.ActorID, in.TargetID)
 		if err != nil {
 			return err
@@ -92,6 +95,9 @@ func ApplyAdminQuotaReset(in AdminQuotaResetInput) (result AdminQuotaResetResult
 		}
 		if user.Status != common.UserStatusEnabled || user.Group != in.ExpectedGroup || in.ExpiresAt <= time.Now().Unix() {
 			return ErrAdminResourceConflict
+		}
+		if err := guardWalletMutation(tx, &user); err != nil {
+			return err
 		}
 		current := int64(user.Quota)
 		if in.DeltaQuota > 0 && current > math.MaxInt64-in.DeltaQuota || in.DeltaQuota < 0 && current < math.MinInt64-in.DeltaQuota {

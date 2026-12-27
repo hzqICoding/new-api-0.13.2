@@ -15,8 +15,14 @@ func OverrideUserQuota(userID, quota int) (int, error) {
 	}
 	oldQuota := 0
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := AssertWriterLease(tx); err != nil {
+			return err
+		}
 		var user User
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, userID).Error; err != nil {
+			return err
+		}
+		if err := guardWalletMutation(tx, &user); err != nil {
 			return err
 		}
 		oldQuota = user.Quota

@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/writerlease"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/driver/mysql"
@@ -175,7 +176,18 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, error) {
 }
 
 func InitDB() (err error) {
-	db, err := chooseDB("SQL_DSN", false)
+	cfg, enabled, configErr := writerlease.Environment("new-api")
+	if configErr != nil || (enabled && cfg.Holder == "maintenance-only") {
+		return ErrWriterUnavailable
+	}
+	var db *gorm.DB
+	if enabled {
+		common.UsingMySQL = true
+		initCol()
+		db, err = openWriterDB(os.Getenv("SQL_DSN"), cfg)
+	} else {
+		db, err = chooseDB("SQL_DSN", false)
+	}
 	if err == nil {
 		if common.DebugEnabled {
 			db = db.Debug()
@@ -195,7 +207,7 @@ func InitDB() (err error) {
 		sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
-		if !common.IsMasterNode {
+		if enabled || !common.IsMasterNode {
 			return nil
 		}
 		if common.UsingMySQL {
@@ -288,6 +300,11 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
+	if DurableSeatWalletEnabled() {
+		if err := MigrateSeatWallet(DB); err != nil {
+			return err
+		}
+	}
 	if common.UsingSQLite {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
 			return err
@@ -357,6 +374,11 @@ func migrateDBFast() error {
 	// Check for any errors
 	for err := range errChan {
 		if err != nil {
+			return err
+		}
+	}
+	if DurableSeatWalletEnabled() {
+		if err := MigrateSeatWallet(DB); err != nil {
 			return err
 		}
 	}
@@ -580,6 +602,9 @@ func closeDB(db *gorm.DB) error {
 }
 
 func CloseDB() error {
+	if stopWriter != nil {
+		stopWriter()
+	}
 	if LOG_DB != DB {
 		err := closeDB(LOG_DB)
 		if err != nil {

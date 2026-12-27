@@ -326,8 +326,7 @@ func HardDeleteUserById(id int) error {
 	if id == 0 {
 		return errors.New("id 为空！")
 	}
-	err := DB.Unscoped().Delete(&User{}, "id = ?", id).Error
-	return err
+	return (&User{Id: id}).HardDelete()
 }
 
 func inviteUser(inviterId int) (err error) {
@@ -503,7 +502,13 @@ func (user *User) Update(updatePassword bool) error {
 	}
 	newUser := *user
 	DB.First(&user, user.Id)
-	if err = DB.Model(user).Updates(newUser).Error; err != nil {
+	updates := DB.Model(user)
+	// Status/profile edits must not replay a stale wallet snapshot after
+	// another process has reserved or settled the same user's operation.
+	if IsCarpoolSeatGroup(user.Group) && HasSeatWalletLedger(DB) {
+		updates = updates.Omit("Quota", "UsedQuota", "RequestCount", "Group")
+	}
+	if err = updates.Updates(newUser).Error; err != nil {
 		return err
 	}
 
@@ -531,6 +536,31 @@ func (user *User) Edit(updatePassword bool) error {
 		updates["password"] = newUser.Password
 	}
 
+	if HasSeatWalletLedger(DB) {
+		err = DB.Transaction(func(tx *gorm.DB) error {
+			if err := AssertWriterLease(tx); err != nil {
+				return err
+			}
+			current, err := walletUser(tx, user.Id)
+			if err != nil {
+				return err
+			}
+			if current.Group != newUser.Group {
+				if err = guardWalletMutation(tx, current); err != nil {
+					return err
+				}
+			}
+			if err = tx.Model(current).Updates(updates).Error; err != nil {
+				return err
+			}
+			*user = *current
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return updateUserCache(*user)
+	}
 	DB.First(&user, user.Id)
 	if err = DB.Model(user).Updates(updates).Error; err != nil {
 		return err
@@ -587,8 +617,25 @@ func (user *User) HardDelete() error {
 	if user.Id == 0 {
 		return errors.New("id 为空！")
 	}
-	err := DB.Unscoped().Delete(user).Error
-	return err
+	if !HasSeatWalletLedger(DB) {
+		return DB.Unscoped().Delete(user).Error
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := AssertWriterLease(tx); err != nil {
+			return err
+		}
+		row, err := walletUser(tx.Unscoped(), user.Id)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err = guardWalletMutation(tx, row); err != nil {
+			return err
+		}
+		return tx.Unscoped().Delete(row).Error
+	})
 }
 
 // ValidateAndFill check password & user status
@@ -886,12 +933,14 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
-	gopool.Go(func() {
-		err := cacheIncrUserQuota(id, int64(quota))
-		if err != nil {
-			common.SysLog("failed to increase user quota: " + err.Error())
-		}
-	})
+	if common.RedisEnabled {
+		gopool.Go(func() {
+			err := cacheIncrUserQuota(id, int64(quota))
+			if err != nil {
+				common.SysLog("failed to increase user quota: " + err.Error())
+			}
+		})
+	}
 	if !db && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
 		return nil
@@ -911,12 +960,14 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
-	gopool.Go(func() {
-		err := cacheDecrUserQuota(id, int64(quota))
-		if err != nil {
-			common.SysLog("failed to decrease user quota: " + err.Error())
-		}
-	})
+	if common.RedisEnabled {
+		gopool.Go(func() {
+			err := cacheDecrUserQuota(id, int64(quota))
+			if err != nil {
+				common.SysLog("failed to decrease user quota: " + err.Error())
+			}
+		})
+	}
 	if !db && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, -quota)
 		return nil

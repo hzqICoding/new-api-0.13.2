@@ -18,10 +18,22 @@ import (
 
 const seatDeferredEstimate = "carpool_deferred_estimate"
 
-func managedSeatWallet(info *relaycommon.RelayInfo) bool {
+func seatWalletScope(info *relaycommon.RelayInfo) bool {
 	return info.UserId > 0 && info.TokenId > 0 && model.IsCarpoolSeatGroup(info.UserGroup) &&
-		info.TokenGroup == info.UserGroup && info.UsingGroup == info.UserGroup &&
-		info.PriceData.GroupRatioInfo.CarpoolPricedAt > 0 && !info.IsPlayground
+		info.TokenGroup == info.UserGroup && info.UsingGroup == info.UserGroup && !info.IsPlayground
+}
+
+func managedSeatWallet(info *relaycommon.RelayInfo) bool {
+	return seatWalletScope(info) && info.PriceData.GroupRatioInfo.CarpoolPricedAt > 0
+}
+
+// Even a legacy-looking free price cannot bypass a missing managed price
+// snapshot after the durable switch is enabled.
+func RequireSeatWalletPrice(info *relaycommon.RelayInfo) *types.NewAPIError {
+	if model.DurableSeatWalletEnabled() && seatWalletScope(info) && !managedSeatWallet(info) {
+		return walletAPIError(model.ErrWalletUnavailable)
+	}
+	return nil
 }
 
 // Only a frozen tiered text price can qualify. These bounds apply solely to

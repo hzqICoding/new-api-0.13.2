@@ -1,0 +1,137 @@
+package model
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// Turning admission off must not discard existing receipts. A legacy
+// database which never installed the feature has no wallet tables at all.
+func HasSeatWalletLedger(db *gorm.DB) bool {
+	return DurableSeatWalletEnabled() || db != nil && db.Migrator().HasTable(&SeatWalletOperation{})
+}
+
+// The caller must lock the user first, in the same order as BeginSeatWallet.
+// A pending debit is temporary headroom, not an entitlement. Read with a
+// lock so a preceding read in a repeatable-read transaction cannot hide it.
+func guardWalletMutation(tx *gorm.DB, user *User) error {
+	if !IsCarpoolSeatGroup(user.Group) || !HasSeatWalletLedger(tx) {
+		return nil
+	}
+	var pending SeatWalletOperation
+	result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").
+		Where("user_id = ? AND (state NOT IN ? OR (task_ref <> ? AND adjustment = ?))",
+			user.Id, []string{WalletSettled, WalletRefunded}, "", "").Limit(1).Find(&pending)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 0 {
+		return ErrAdminResourceConflict
+	}
+	return nil
+}
+
+// AdminAdjustUserQuota is the administrator's signed adjustment path.
+// Existing non-seat and unprovisioned installations keep the original
+// immediate update and cache handling.
+func AdminAdjustUserQuota(userID, delta int) error {
+	if userID <= 0 || delta == 0 {
+		return ErrAdminResourceConflict
+	}
+	if !HasSeatWalletLedger(DB) {
+		if delta > 0 {
+			return IncreaseUserQuota(userID, delta, true)
+		}
+		return DecreaseUserQuota(userID, -delta, true)
+	}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := AssertWriterLease(tx); err != nil {
+			return err
+		}
+		user, err := walletUser(tx, userID)
+		if err != nil {
+			return err
+		}
+		if err := guardWalletMutation(tx, user); err != nil {
+			return err
+		}
+		next, ok := seatTransferQuotaSum(user.Quota, int64(delta))
+		if !ok {
+			return ErrAdminResourceConflict
+		}
+		return tx.Model(user).UpdateColumn("quota", next).Error
+	})
+	if err == nil && common.RedisEnabled {
+		return adminCacheResult(InvalidateUserCache(userID))
+	}
+	return err
+}
+
+// Record only an opaque identity check. A recreated row with the same ID
+// must never inherit a pending settlement for the old credential.
+func SeatWalletTokenIdentity(key string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("seat-wallet-token-v1\x00" + key))
+	return hex.EncodeToString(sum[:])
+}
+
+func walletToken(tx *gorm.DB, op *SeatWalletOperation, authorize bool) (*Token, error) {
+	q := tx
+	if !authorize {
+		// A revoked credential cannot issue a new request but its original row
+		// still owns historical debits/refunds. Never remove deleted_at.
+		q = q.Unscoped()
+	}
+	var token Token
+	if err := q.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND user_id = ?", op.TokenID, op.UserID).Take(&token).Error; err != nil {
+		return nil, err
+	}
+	identity := SeatWalletTokenIdentity(token.Key)
+	if token.Group != op.SeatGroup || identity == "" || op.TokenIdentity != "" && op.TokenIdentity != identity {
+		return nil, ErrWalletConflict
+	}
+	if op.TokenIdentity == "" && op.Version > 0 && token.CreatedTime > op.CreatedAt {
+		return nil, ErrWalletConflict
+	}
+	if op.TokenIdentity == "" && op.Version == 0 {
+		op.TokenIdentity = identity
+	}
+	return &token, nil
+}
+
+func authorizeWallet(user *User, token *Token, op *SeatWalletOperation, ip string, held int) error {
+	if user.DeletedAt.Valid || user.Group != op.SeatGroup || user.Status != common.UserStatusEnabled ||
+		token.Status != common.TokenStatusEnabled || token.ExpiredTime != -1 && token.ExpiredTime <= time.Now().Unix() {
+		return ErrWalletConflict
+	}
+	if token.ModelLimitsEnabled && !token.GetModelLimitsMap()[ratio_setting.FormatMatchingModelName(op.ModelName)] {
+		return ErrWalletConflict
+	}
+	if allowed := token.GetIpLimits(); len(allowed) > 0 {
+		client := net.ParseIP(ip)
+		if client == nil || !common.IsIpInCIDRList(client, allowed) {
+			return ErrWalletConflict
+		}
+	}
+	if user.Quota < 0 || int64(user.Quota)+int64(held) < int64(common.QuotaPerUnit/10) {
+		return ErrWalletFunds
+	}
+	if !token.UnlimitedQuota && (token.RemainQuota < 0 || int64(token.RemainQuota)+int64(held) <= 0) {
+		return ErrWalletToken
+	}
+	return nil
+}
+
+func DispatchSeatWallet(ctx context.Context, id string, channelID int, ip string) error {
+	return markSeatWallet(ctx, id, WalletDispatching, channelID, ip)
+}

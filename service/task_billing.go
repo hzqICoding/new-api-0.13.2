@@ -14,9 +14,13 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// LogTaskConsumption 记录任务消费日志和统计信息（仅记录，不涉及实际扣费）。
-// 实际扣费已由 BillingSession（PreConsumeBilling + SettleBilling）完成。
-func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
+// LogTaskConsumption keeps legacy billing separate. Durable seats commit
+// the accepted task, its charge and the usage log together.
+func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, tasks ...*model.Task) {
+	var attachment any
+	if len(tasks) > 0 {
+		attachment = tasks[0]
+	}
 	tokenName := c.GetString("token_name")
 	logContent := fmt.Sprintf("操作 %s", info.Action)
 	// 支持任务仅按次计费
@@ -51,7 +55,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 		other["is_model_mapped"] = true
 		other["upstream_model_name"] = info.UpstreamModelName
 	}
-	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
+	_ = recordWalletAndTask(c, info, model.RecordConsumeLogParams{
 		ChannelId: info.ChannelId,
 		ModelName: info.OriginModelName,
 		TokenName: tokenName,
@@ -60,7 +64,10 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 		TokenId:   info.TokenId,
 		Group:     info.UsingGroup,
 		Other:     other,
-	})
+	}, true, attachment)
+	if durableSession(info) != nil {
+		return
+	}
 	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
 	model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
 }
@@ -155,9 +162,28 @@ func taskModelName(task *model.Task) string {
 	return task.Properties.OriginModelName
 }
 
-// RefundTaskQuota 统一的任务失败退款逻辑。
-// 当异步任务失败时，将预扣的 quota 退还给用户（支持钱包和订阅），并退还令牌额度。
+func durableTaskCorrection(ctx context.Context, task *model.Task, actual int, reason string) bool {
+	bc := task.PrivateData.BillingContext
+	if bc == nil || bc.WalletOperationID == "" {
+		return false
+	}
+	other := taskBillingOther(task)
+	other["task_id"] = task.TaskID
+	other["actual_quota"] = actual
+	entry := model.Log{Content: reason, ModelName: taskModelName(task), Other: common.MapToJsonStr(other)}
+	if err := model.AdjustSeatWallet(context.Background(), bc.WalletOperationID, "task", fmt.Sprintf("task:%d", task.ID), actual, entry); err != nil {
+		logger.LogError(ctx, "seat_wallet event=task_adjustment_pending")
+	} else {
+		task.Quota = actual
+	}
+	return true
+}
+
 func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) {
+	if durableTaskCorrection(ctx, task, 0, reason) {
+		return
+	}
+
 	quota := task.Quota
 	if quota == 0 {
 		return
@@ -194,6 +220,9 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) {
 // reason 用于日志记录（例如 "token重算" 或 "adaptor调整"）。
 func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int, reason string) {
 	if actualQuota <= 0 {
+		return
+	}
+	if durableTaskCorrection(ctx, task, actualQuota, reason) {
 		return
 	}
 	preConsumedQuota := task.Quota

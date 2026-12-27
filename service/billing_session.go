@@ -23,6 +23,7 @@ import (
 // BillingSession 封装单次请求的预扣费/结算/退款生命周期。
 // 实现 relaycommon.BillingSettler 接口。
 type BillingSession struct {
+	wallet           *durableWallet
 	relayInfo        *relaycommon.RelayInfo
 	funding          FundingSource
 	preConsumedQuota int  // 实际预扣额度（信任用户可能为 0）
@@ -41,6 +42,9 @@ type BillingSession struct {
 func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.wallet != nil {
+		return s.settleWalletLocked(actualQuota, nil, nil)
+	}
 	if s.settled {
 		return nil
 	}
@@ -81,6 +85,11 @@ func (s *BillingSession) Settle(actualQuota int) error {
 // Refund 退还所有预扣费，幂等安全，异步执行。
 func (s *BillingSession) Refund(c *gin.Context) {
 	s.mu.Lock()
+	if s.wallet != nil {
+		defer s.mu.Unlock()
+		s.refundWalletLocked(c)
+		return
+	}
 	if s.settled || s.refunded || !s.needsRefundLocked() {
 		s.mu.Unlock()
 		return
@@ -140,6 +149,9 @@ func (s *BillingSession) needsRefundLocked() bool {
 		// fundingSettled 时资金来源已提交结算，不能再退预扣费
 		return false
 	}
+	if s.wallet != nil {
+		return s.wallet.state == model.WalletReserved
+	}
 	if s.tokenConsumed > 0 {
 		return true
 	}
@@ -152,6 +164,8 @@ func (s *BillingSession) needsRefundLocked() bool {
 
 // GetPreConsumedQuota 返回实际预扣的额度。
 func (s *BillingSession) GetPreConsumedQuota() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.preConsumedQuota
 }
 
@@ -168,6 +182,9 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 		return nil
 	}
 
+	if s.wallet != nil {
+		return s.reserveWalletLocked(targetQuota)
+	}
 	if err := s.reserveFunding(delta); err != nil {
 		return err
 	}
@@ -358,6 +375,24 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 
 	pref := common.NormalizeBillingPreference(relayInfo.UserSetting.BillingPreference)
 
+	var operation model.SeatWalletOperation
+	if err := RequireSeatWalletPrice(relayInfo); err != nil {
+		return nil, err
+	}
+	durable := pref != "subscription_only" && model.DurableSeatWalletEnabled() && managedSeatWallet(relayInfo)
+	// A receipt survives configuration changes, group transfers and switching
+	// funding preferences. Check it before taking any legacy or subscription path.
+	prior := model.IsCarpoolSeatGroup(relayInfo.UserGroup) && c != nil && c.Request != nil && c.Request.Header.Get("Idempotency-Key") != "" && model.HasSeatWalletLedger(model.DB)
+	if durable || prior {
+		var err error
+		operation, err = walletOperation(c, relayInfo)
+		if err != nil {
+			return nil, walletAPIError(err)
+		}
+		if err = model.CheckSeatWalletReplay(c.Request.Context(), operation); err != nil {
+			return nil, walletAPIError(err)
+		}
+	}
 	// 钱包路径需要先检查用户额度
 	tryWallet := func() (*BillingSession, *types.NewAPIError) {
 		var userQuota int
@@ -392,6 +427,12 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		session := &BillingSession{
 			relayInfo: relayInfo,
 			funding:   &WalletFunding{userId: relayInfo.UserId, immediate: immediate},
+		}
+		if durable {
+			if apiErr := session.beginWallet(c, operation, reserve, immediate); apiErr != nil {
+				return nil, apiErr
+			}
+			return session, nil
 		}
 		if apiErr := session.preConsume(c, reserve); apiErr != nil {
 			return nil, apiErr

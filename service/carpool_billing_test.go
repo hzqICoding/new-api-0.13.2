@@ -70,8 +70,19 @@ func loadCarpoolPricingFixture(t *testing.T) (carpoolPricingFixture, map[string]
 	require.NoError(t, err)
 	var old map[string]json.RawMessage
 	require.NoError(t, common.Unmarshal(oldData, &old))
+	// Restore only this fixture's pricing keys. Rewriting unrelated settings
+	// races background performance sampling started by real settlements.
+	pricingKeys := []string{"billing_setting.billing_mode", "billing_setting.billing_expr", "billing_setting.group_ratio_override"}
 	savedConfig := map[string]string{}
-	require.NoError(t, config.GlobalConfig.SaveToDB(func(k, v string) error { savedConfig[k] = v; return nil }))
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(k, v string) error {
+		for _, key := range pricingKeys {
+			if k == key {
+				savedConfig[k] = v
+				break
+			}
+		}
+		return nil
+	}))
 	updates := map[string]struct {
 		read  func() string
 		write func(string) error
@@ -101,7 +112,7 @@ func loadCarpoolPricingFixture(t *testing.T) (carpoolPricingFixture, map[string]
 		require.NoError(t, write(string(raw)), name)
 	}
 	configValues := map[string]string{}
-	for _, key := range []string{"billing_setting.billing_mode", "billing_setting.billing_expr", "billing_setting.group_ratio_override"} {
+	for _, key := range pricingKeys {
 		configValues[key] = string(f.Pricing[key])
 	}
 	require.NoError(t, config.GlobalConfig.LoadFromDB(configValues))

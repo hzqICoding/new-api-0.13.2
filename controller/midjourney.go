@@ -180,7 +180,18 @@ func UpdateMidjourneyTaskBulk() {
 				won, err := task.UpdateWithStatus(preStatus)
 				if err != nil {
 					logger.LogError(ctx, "UpdateMidjourneyTask task error: "+err.Error())
+				} else if won && task.Status == "SUCCESS" && !shouldReturnQuota {
+					if _, err := model.FinalizeMidjourneySeatWallet(ctx, task, false); err != nil {
+						logger.LogError(ctx, "seat_wallet event=mj_settlement_pending")
+					}
 				} else if won && shouldReturnQuota {
+					if handled, err := model.FinalizeMidjourneySeatWallet(ctx, task, true); handled {
+						if err != nil {
+							logger.LogError(ctx, "seat_wallet event=mj_refund_pending")
+						}
+						release()
+						continue
+					}
 					err = model.IncreaseUserQuota(task.UserId, task.Quota, false)
 					if err != nil {
 						logger.LogError(ctx, "fail to increase user quota: "+err.Error())
