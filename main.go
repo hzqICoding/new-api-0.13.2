@@ -150,6 +150,13 @@ func main() {
 
 	// Initialize HTTP server
 	server := gin.New()
+	if err := middleware.ConfigureTrustedProxies(server, os.Getenv(middleware.TrustedProxiesEnv)); err != nil {
+		common.SysError("[ingress] event=proxy_config_invalid policy=direct_only")
+	} else if strings.TrimSpace(os.Getenv(middleware.TrustedProxiesEnv)) == "" {
+		common.SysLog("[ingress] event=proxy_config_empty policy=direct_only")
+	} else {
+		common.SysLog("[ingress] event=proxy_config_loaded policy=single_real_ip")
+	}
 	server.Use(gin.CustomRecovery(func(c *gin.Context, err any) {
 		common.SysLog(fmt.Sprintf("panic detected: %v", err))
 		c.JSON(http.StatusInternalServerError, gin.H{

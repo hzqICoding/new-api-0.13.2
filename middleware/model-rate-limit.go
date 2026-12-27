@@ -130,9 +130,12 @@ func redisRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) g
 	}
 }
 
+// Login and site traffic must not evict or exhaust model RPM counters.
+var modelRequestLimiter common.InMemoryRateLimiter
+
 // 内存限流处理器
 func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) gin.HandlerFunc {
-	inMemoryRateLimiter.Init(time.Duration(setting.ModelRequestRateLimitDurationMinutes) * time.Minute)
+	modelRequestLimiter.Init(time.Duration(setting.ModelRequestRateLimitDurationMinutes) * time.Minute)
 
 	return func(c *gin.Context) {
 		userId := strconv.Itoa(c.GetInt("id"))
@@ -140,7 +143,7 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 		successKey := ModelRequestRateLimitSuccessCountMark + userId
 
 		// 1. 检查总请求数限制（当totalMaxCount为0时跳过）
-		if totalMaxCount > 0 && !inMemoryRateLimiter.Request(totalKey, totalMaxCount, duration) {
+		if totalMaxCount > 0 && !modelRequestLimiter.Request(totalKey, totalMaxCount, duration) {
 			c.Set(relayFailureReasonKey, "rate_limit")
 			abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("请求过于频繁：%d 分钟内最多 %d 次请求（含失败），请稍后重试", setting.ModelRequestRateLimitDurationMinutes, totalMaxCount), "model_rate_limit")
 			return
@@ -149,7 +152,7 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 		// 2. 检查成功请求数限制
 		// 使用一个临时key来检查限制，这样可以避免实际记录
 		checkKey := successKey + "_check"
-		if !inMemoryRateLimiter.Request(checkKey, successMaxCount, duration) {
+		if !modelRequestLimiter.Request(checkKey, successMaxCount, duration) {
 			c.Set(relayFailureReasonKey, "rate_limit")
 			abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("请求过于频繁：%d 分钟内最多 %d 次请求（含失败），请稍后重试", setting.ModelRequestRateLimitDurationMinutes, successMaxCount), "model_rate_limit")
 			return
@@ -160,7 +163,7 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 
 		// 4. 如果请求成功，记录到实际的成功请求计数中
 		if c.Writer.Status() < 400 {
-			inMemoryRateLimiter.Request(successKey, successMaxCount, duration)
+			modelRequestLimiter.Request(successKey, successMaxCount, duration)
 		}
 	}
 }

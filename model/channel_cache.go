@@ -21,18 +21,38 @@ import (
 )
 
 type channelCacheSnapshot struct {
-	routes map[string]map[string][]int
-	byID   map[int]*Channel // includes disabled channels
+	routes        map[string]map[string][]int
+	byID          map[int]*Channel // includes disabled channels
+	lastSuccess   time.Time
+	refreshFailed bool
 }
 
 const channelCacheTag = "[channel_cache]"
 
 var (
-	channelSyncLock      sync.RWMutex
-	channelCache         channelCacheSnapshot // nil maps until the first successful load
-	channelCacheVersion  uint64
-	channelStatusPending bool
+	errChannelCacheSuperseded = errors.New("superseded")
+	channelSyncLock           sync.RWMutex
+	channelCache              channelCacheSnapshot // nil maps until the first successful load
+	channelCacheVersion       uint64
+	channelStatusPending      bool
 )
+
+type ChannelCacheReadiness struct {
+	Initialized   bool
+	LastSuccess   time.Time
+	RefreshFailed bool
+}
+
+// GetChannelCacheReadiness returns the state of the published routing snapshot.
+func GetChannelCacheReadiness() ChannelCacheReadiness {
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	return ChannelCacheReadiness{
+		Initialized:   !channelCache.lastSuccess.IsZero(),
+		LastSuccess:   channelCache.lastSuccess,
+		RefreshFailed: channelCache.refreshFailed,
+	}
+}
 
 func nextChannelCacheVersion() uint64 {
 	channelSyncLock.Lock()
@@ -53,6 +73,13 @@ func InitChannelCache() (err error) {
 			err = errors.New("panic")
 		}
 		if err != nil {
+			if version != 0 && !errors.Is(err, errChannelCacheSuperseded) {
+				channelSyncLock.Lock()
+				if version == channelCacheVersion {
+					channelCache.refreshFailed = true
+				}
+				channelSyncLock.Unlock()
+			}
 			common.SysError(fmt.Sprintf("%s event=refresh_failed version=%d stage=%s code=%s", channelCacheTag, version, stage, err))
 		}
 	}()
@@ -179,7 +206,7 @@ func publishChannelCache(version uint64, next channelCacheSnapshot) error {
 	channelSyncLock.Lock()
 	defer channelSyncLock.Unlock()
 	if channelStatusPending || version != channelCacheVersion {
-		return errors.New("superseded")
+		return errChannelCacheSuperseded
 	}
 	// The polling cursor is protected by channelSyncLock. Never acquire a
 	// polling mutex here: ManageMultiKeys can already hold it during refresh.
@@ -190,6 +217,8 @@ func publishChannelCache(version uint64, next channelCacheSnapshot) error {
 			ch.ChannelInfo.MultiKeyPollingIndex = old.ChannelInfo.MultiKeyPollingIndex
 		}
 	}
+	next.lastSuccess = time.Now().UTC()
+	next.refreshFailed = false
 	channelCache = next
 	return nil
 }

@@ -149,7 +149,7 @@ var failureRateLimitTestUser atomic.Int64
 
 func TestRelayFailureMemoryRateLimit(t *testing.T) {
 	// Initialize once without a janitor; unique user IDs isolate limiter keys.
-	inMemoryRateLimiter.Init(0)
+	modelRequestLimiter.Init(0)
 	for _, limits := range [][2]int{{1, 100}, {0, 1}} {
 		t.Run(fmt.Sprint(limits), func(t *testing.T) {
 			db := failureTestDB(t)
