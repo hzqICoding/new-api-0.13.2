@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/internal/admission"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -21,6 +22,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 
@@ -30,6 +32,29 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
+
+func prepareRelayBudget(c *gin.Context) error {
+	if admission.FromContext(c.Request.Context()) == nil {
+		return nil
+	}
+	channel, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	return common.PrepareRelayAttempt(c, !model_setting.GetGlobalSettings().PassThroughRequestEnabled && !channel.PassThroughBodyEnabled)
+}
+
+func relayBudgetFailure(c *gin.Context, err error) *types.NewAPIError {
+	status := common.RelayAdmissionStatus(err)
+	if status == 0 {
+		status = http.StatusBadRequest
+	}
+	message := "请求体无效"
+	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+		c.Header("Retry-After", "2")
+		message = "请求处理繁忙，请稍后重试"
+	} else if status == http.StatusRequestEntityTooLarge {
+		message = "请求体过大，请减小后重试"
+	}
+	return types.NewErrorWithStatusCode(errors.New(message), types.ErrorCodeReadRequestBodyFailed, status, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+}
 
 func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	var err *types.NewAPIError
@@ -163,6 +188,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	// common.SetContextKey(c, constant.ContextKeyTokenCountMeta, meta)
 
+	// Reserve the first output before billing. The selected channel is
+	// already in the request context. A retry can select a different one.
+	if err := prepareRelayBudget(c); err != nil {
+		newAPIError = relayBudgetFailure(c, err)
+		return
+	}
+	defer common.EndRelayAttempt(c)
 	if priceData.FreeModel {
 		logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
 	} else {
@@ -203,6 +235,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		addUsedChannel(c, channel.Id)
+		if relayInfo.RetryIndex > 0 {
+			if err := prepareRelayBudget(c); err != nil {
+				newAPIError = relayBudgetFailure(c, err)
+				break
+			}
+		}
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
 			// Ensure consistent 413 for oversized bodies even when error occurs later (e.g., retry path)
@@ -226,6 +264,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 
+		budgetErr := common.RelayBudgetError(c)
+		common.EndRelayAttempt(c)
+		if budgetErr != nil {
+			newAPIError = relayBudgetFailure(c, budgetErr)
+			break
+		}
 		if newAPIError == nil {
 			relayInfo.LastError = nil
 			return

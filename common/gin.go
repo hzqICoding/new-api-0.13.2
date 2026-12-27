@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/admission"
 	"github.com/pkg/errors"
 
 	"github.com/gin-gonic/gin"
@@ -66,8 +67,15 @@ func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 	contentLength := c.Request.ContentLength
 
 	// 使用新的存储系统
-	storage, err := CreateBodyStorageFromReader(c.Request.Body, contentLength, maxBytes)
-	_ = c.Request.Body.Close()
+	var storage BodyStorage
+	var err error
+	body := c.Request.Body
+	defer body.Close()
+	if admission.FromContext(c.Request.Context()) != nil {
+		storage, err = readAdmittedBody(c.Request.Context(), body, contentLength, maxBytes)
+	} else {
+		storage, err = CreateBodyStorageFromReader(body, contentLength, maxBytes)
+	}
 
 	if err != nil {
 		if IsRequestBodyTooLargeError(err) {

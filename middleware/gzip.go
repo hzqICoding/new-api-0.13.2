@@ -2,24 +2,54 @@ package middleware
 
 import (
 	"compress/gzip"
+	"errors"
 	"io"
 	"net/http"
+	"strings"
+	"sync"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/admission"
 	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
 )
 
-type readCloser struct {
-	io.Reader
-	closeFn func() error
+// NewReader may consume the header. Never do that until admission has
+// completed and the handler starts reading the authenticated request.
+type lazyDecodedBody struct {
+	raw       io.ReadCloser
+	coding    string
+	reader    io.Reader
+	gzip      *gzip.Reader
+	once      sync.Once
+	firstErr  error
+	closeOnce sync.Once
+	closeErr  error
 }
 
-func (rc *readCloser) Close() error {
-	if rc.closeFn != nil {
-		return rc.closeFn()
+func (b *lazyDecodedBody) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		if b.coding == "gzip" {
+			b.gzip, b.firstErr = gzip.NewReader(b.raw)
+			b.reader = b.gzip
+		} else {
+			b.reader = brotli.NewReader(b.raw)
+		}
+	})
+	if b.firstErr != nil {
+		return 0, b.firstErr
 	}
-	return nil
+	return b.reader.Read(p)
+}
+func (b *lazyDecodedBody) Close() error {
+	b.closeOnce.Do(func() {
+		if b.gzip != nil {
+			_ = b.gzip.Close()
+		}
+		b.closeErr = b.raw.Close()
+	})
+	return b.closeErr
 }
 
 func DecompressRequestMiddleware() gin.HandlerFunc {
@@ -32,45 +62,52 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 		if maxMB <= 0 {
 			maxMB = 32
 		}
-		maxBytes := int64(maxMB) << 20
-
-		origBody := c.Request.Body
-		wrapMaxBytes := func(body io.ReadCloser) io.ReadCloser {
-			return http.MaxBytesReader(c.Writer, body, maxBytes)
+		limited := RelayBodyAdmissionRoute(c)
+		if limited && (constant.MaxRequestBodyMB <= 0 || maxMB > 64) {
+			maxMB = 64
 		}
-
-		switch c.GetHeader("Content-Encoding") {
-		case "gzip":
-			gzipReader, err := gzip.NewReader(origBody)
-			if err != nil {
-				_ = origBody.Close()
-				c.AbortWithStatus(http.StatusBadRequest)
+		maxBytes := int64(maxMB) << 20
+		if limited && c.Request.ContentLength > maxBytes {
+			abortBodyAdmission(c, admission.ErrTooLarge)
+			return
+		}
+		coding := strings.ToLower(strings.TrimSpace(c.GetHeader("Content-Encoding")))
+		raw := c.Request.Body
+		if limited {
+			if len(c.Request.Header.Values("Content-Encoding")) > 1 || (coding != "" && coding != "identity" && coding != "gzip" && coding != "br") {
+				abortWithOpenAiMessage(c, http.StatusUnsupportedMediaType, "不支持的请求压缩格式")
 				return
 			}
-			// Replace the request body with the decompressed data, and enforce a max size (post-decompression).
-			c.Request.Body = wrapMaxBytes(&readCloser{
-				Reader: gzipReader,
-				closeFn: func() error {
-					_ = gzipReader.Close()
-					return origBody.Close()
-				},
-			})
-			c.Request.Header.Del("Content-Encoding")
-		case "br":
-			reader := brotli.NewReader(origBody)
-			c.Request.Body = wrapMaxBytes(&readCloser{
-				Reader: reader,
-				closeFn: func() error {
-					return origBody.Close()
-				},
-			})
-			c.Request.Header.Del("Content-Encoding")
-		default:
-			// Even for uncompressed bodies, enforce a max size to avoid huge request allocations.
-			c.Request.Body = wrapMaxBytes(origBody)
+			raw = http.MaxBytesReader(c.Writer, raw, maxBytes)
 		}
-
-		// Continue processing the request
+		if coding == "gzip" || coding == "br" {
+			raw = &lazyDecodedBody{raw: raw, coding: coding}
+			c.Request.Header.Del("Content-Encoding")
+			c.Request.Header.Del("Content-Length")
+			c.Request.ContentLength = -1
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, raw, maxBytes)
 		c.Next()
 	}
+}
+
+// Abort before channel selection and precharge. Unknown parsing errors
+// continue through the original protocol-specific error handler.
+func abortBodyAdmission(c *gin.Context, err error) bool {
+	switch {
+	case common.IsRequestBodyTooLargeError(err), errors.Is(err, admission.ErrTooLarge):
+		c.Set(relayFailureReasonKey, "request_too_large")
+		abortWithOpenAiMessage(c, http.StatusRequestEntityTooLarge, "请求体过大，请减小后重试")
+	case errors.Is(err, admission.ErrCapacity), errors.Is(err, admission.ErrUser):
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, admission.ErrUser) {
+			status = http.StatusTooManyRequests
+		}
+		c.Header("Retry-After", "2")
+		c.Set(relayFailureReasonKey, "rate_limit")
+		abortWithOpenAiMessage(c, status, "请求处理繁忙，请稍后重试")
+	default:
+		return false
+	}
+	return true
 }

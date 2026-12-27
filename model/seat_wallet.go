@@ -10,12 +10,26 @@ import (
 // GetSeatWalletQuota includes queued deltas exactly once, even during a batch
 // flush. Never authorize a paused/zeroed wallet from a pending credit alone.
 func GetSeatWalletQuota(userID int) (int, error) {
+	return seatWalletQuota(userID, func() (int, error) { return GetUserQuota(userID, true) })
+}
+
+// ReadRelaySeatWallet reads the wallet and pending deltas without refreshing
+// the Redis quota cache. Billing still authorizes from the actual model price.
+func ReadRelaySeatWallet(ctx context.Context, userID int) (int, error) {
+	return seatWalletQuota(userID, func() (int, error) {
+		var quota int
+		err := relayIdentityDB(ctx).Model(&User{}).Where("id = ?", userID).Select("quota").Find(&quota).Error
+		return quota, err
+	})
+}
+
+func seatWalletQuota(userID int, load func() (int, error)) (int, error) {
 	if !common.BatchUpdateEnabled {
-		return GetUserQuota(userID, true)
+		return load()
 	}
 	batchQuotaFlushMu.RLock()
 	defer batchQuotaFlushMu.RUnlock()
-	quota, err := GetUserQuota(userID, true)
+	quota, err := load()
 	if err != nil || quota <= 0 {
 		return quota, err
 	}

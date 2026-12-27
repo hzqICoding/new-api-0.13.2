@@ -59,3 +59,8 @@ func JsonRawMessageToString(data json.RawMessage) string {
 	}
 	return value
 }
+
+type relayEncoderWriter func([]byte) (int, error)
+
+func (w relayEncoderWriter) Write(p []byte) (int, error)    { return w(p) }
+func encodeRelayJSON(v any, write relayEncoderWriter) error { return json.NewEncoder(write).Encode(v) }

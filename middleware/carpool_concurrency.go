@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/admission"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
@@ -132,16 +133,25 @@ type carpoolLeaseRef struct {
 }
 
 type carpoolWaiter struct {
-	user     *carpoolUserState
-	ctx      context.Context
-	path     string
-	deadline time.Time
-	wait     time.Duration // Policy wait captured at enqueue, unchanged by refreshes.
-	notify   chan struct{}
-	state    carpoolWaiterState
-	lease    carpoolLeaseRef
-	limit    int
+	user             *carpoolUserState
+	ctx              context.Context
+	path             string
+	deadline         time.Time
+	wait             time.Duration // Policy wait captured at enqueue, unchanged by refreshes.
+	notify           chan struct{}
+	state            carpoolWaiterState
+	lease            carpoolLeaseRef
+	limit            int
+	availabilityOnly bool
 }
+
+type carpoolAcquireMode uint8
+
+const (
+	carpoolWaitForLease carpoolAcquireMode = iota
+	carpoolTryLease
+	carpoolWaitForAvailability
+)
 
 type carpoolAdmission struct {
 	lease     carpoolLeaseRef
@@ -149,6 +159,7 @@ type carpoolAdmission struct {
 	limit     int
 	rejected  bool
 	cancelled bool
+	blocked   bool
 }
 
 type carpoolLimiter struct {
@@ -298,14 +309,18 @@ func (l *carpoolLimiter) decideLocked(w *carpoolWaiter, accept bool, p *carpoolP
 		case "off":
 			w.state = carpoolReleasedByPolicy
 		case "observe":
-			l.observeLocked(w.user, limit, w.path, logs)
-			w.lease = l.leaseLocked(w.user, now)
+			if !w.availabilityOnly {
+				l.observeLocked(w.user, limit, w.path, logs)
+				w.lease = l.leaseLocked(w.user, now)
+			}
 			w.state = carpoolReleasedByPolicy
 		case "enforce":
 			if accept || w.user.inflight >= limit {
 				return // Only the FIFO dispatcher may grant a waiting request.
 			}
-			w.lease = l.leaseLocked(w.user, now)
+			if !w.availabilityOnly {
+				w.lease = l.leaseLocked(w.user, now)
+			}
 			w.state = carpoolGranted
 		}
 		l.leaveQueueLocked(w)
@@ -332,7 +347,13 @@ func (l *carpoolLimiter) applyUserLocked(user *carpoolUserState, p *carpoolPolic
 	l.cleanupLocked(user)
 }
 
-func (l *carpoolLimiter) acquire(ctx context.Context, id int, path string) (a carpoolAdmission) {
+func (l *carpoolLimiter) acquire(ctx context.Context, id int, path string) carpoolAdmission {
+	return l.acquireWithBudget(ctx, id, path, time.Time{}, carpoolWaitForLease)
+}
+
+// The joint body/seat gate tries a nonblocking lease while a body ticket is
+// held, then waits only for availability after returning that ticket.
+func (l *carpoolLimiter) acquireWithBudget(ctx context.Context, id int, path string, deadline time.Time, acquireMode carpoolAcquireMode) (a carpoolAdmission) {
 	l.RefreshAndApply(func(p *carpoolPolicy, now time.Time, logs *[]string) {
 		if ctx.Err() != nil {
 			a.cancelled = true
@@ -349,18 +370,29 @@ func (l *carpoolLimiter) acquire(ctx context.Context, id int, path string) (a ca
 		}
 		a.limit = limit
 		if mode == "observe" {
-			l.observeLocked(user, limit, path, logs)
-			a.lease = l.leaseLocked(user, now)
+			if acquireMode != carpoolWaitForAvailability {
+				l.observeLocked(user, limit, path, logs)
+				a.lease = l.leaseLocked(user, now)
+			}
 		} else if user.inflight < limit && len(user.waiters) == 0 {
-			a.lease = l.leaseLocked(user, now)
+			if acquireMode != carpoolWaitForAvailability {
+				a.lease = l.leaseLocked(user, now)
+			}
 		} else if len(user.waiters) >= limit {
 			a.rejected = true
 			*logs = append(*logs, fmt.Sprintf("[carpool-concurrency] reject user=%d inflight=%d limit=%d reason=queue_full", id, user.inflight, limit))
+		} else if acquireMode == carpoolTryLease {
+			a.blocked = true
 		} else {
-			a.waiter = &carpoolWaiter{user: user, ctx: ctx, path: path, deadline: now.Add(p.wait), wait: p.wait, notify: make(chan struct{}), limit: limit}
+			wait := p.wait
+			if !deadline.IsZero() {
+				wait = min(wait, max(0, deadline.Sub(now)))
+			}
+			a.waiter = &carpoolWaiter{user: user, ctx: ctx, path: path, deadline: now.Add(wait), wait: wait, notify: make(chan struct{}), limit: limit, availabilityOnly: acquireMode == carpoolWaitForAvailability}
 			user.waiters = append(user.waiters, a.waiter)
 			l.applyUserLocked(user, p, now, logs)
 		}
+		l.cleanupLocked(user)
 	})
 	return a
 }
@@ -394,42 +426,12 @@ func CarpoolConcurrencyLimit() gin.HandlerFunc {
 
 func (l *carpoolLimiter) middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		a := l.acquire(c.Request.Context(), c.GetInt("id"), c.Request.URL.Path)
-		if a.waiter != nil {
-			w := a.waiter
-			timer := time.NewTimer(max(0, w.deadline.Sub(l.now())))
-			defer timer.Stop()
-			ticker := time.NewTicker(l.checkInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-w.notify:
-				case <-timer.C:
-				case <-w.ctx.Done():
-				case <-ticker.C:
-				}
-				state, lease, limit := l.resolve(w)
-				if state == carpoolWaiting {
-					continue
-				}
-				a.lease, a.limit = lease, limit
-				a.cancelled = state == carpoolCancelled
-				a.rejected = state == carpoolTimedOut
-				break
-			}
-		}
-		if a.cancelled {
-			c.Abort()
+		if pending, ok := c.Get(pendingRelayIdentityKey); ok {
+			l.jointRelayAdmission(c, admission.Default, pending.(*relayIdentity), true)
 			return
 		}
-		if a.rejected {
-			c.Set(relayFailureReasonKey, "concurrency_queue_full")
-			message := fmt.Sprintf("当前座位最大并发为 %d，排队已满，请稍后重试", a.limit)
-			if a.waiter != nil {
-				c.Set(relayFailureReasonKey, "concurrency_timeout")
-				message = fmt.Sprintf("当前座位最大并发为 %d，已等待 %d 秒仍无空位，请稍后重试", a.limit, int(a.waiter.wait/time.Second))
-			}
-			abortWithOpenAiMessage(c, http.StatusTooManyRequests, message, types.ErrorCode("carpool_concurrency_limit"))
+		a := l.await(l.acquire(c.Request.Context(), c.GetInt("id"), c.Request.URL.Path))
+		if abortCarpoolAdmission(c, a) {
 			return
 		}
 		if a.lease.id != 0 {
@@ -437,4 +439,50 @@ func (l *carpoolLimiter) middleware() gin.HandlerFunc {
 		}
 		c.Next()
 	}
+}
+
+func (l *carpoolLimiter) await(a carpoolAdmission) carpoolAdmission {
+	if a.waiter == nil {
+		return a
+	}
+	w := a.waiter
+	timer := time.NewTimer(max(0, w.deadline.Sub(l.now())))
+	defer timer.Stop()
+	ticker := time.NewTicker(l.checkInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.notify:
+		case <-timer.C:
+		case <-w.ctx.Done():
+		case <-ticker.C:
+		}
+		state, lease, limit := l.resolve(w)
+		if state == carpoolWaiting {
+			continue
+		}
+		a.lease, a.limit = lease, limit
+		a.cancelled = state == carpoolCancelled
+		a.rejected = state == carpoolTimedOut
+		return a
+	}
+}
+
+func abortCarpoolAdmission(c *gin.Context, a carpoolAdmission) bool {
+	if a.cancelled {
+		c.Abort()
+		return true
+	}
+	if !a.rejected {
+		return false
+	}
+	c.Set(relayFailureReasonKey, "concurrency_queue_full")
+	message := fmt.Sprintf("当前座位最大并发为 %d，排队已满，请稍后重试", a.limit)
+	if a.waiter != nil {
+		c.Set(relayFailureReasonKey, "concurrency_timeout")
+		seconds := (a.waiter.wait + time.Second - 1) / time.Second
+		message = fmt.Sprintf("当前座位最大并发为 %d，已等待 %d 秒仍无空位，请稍后重试", a.limit, seconds)
+	}
+	abortWithOpenAiMessage(c, http.StatusTooManyRequests, message, types.ErrorCode("carpool_concurrency_limit"))
+	return true
 }

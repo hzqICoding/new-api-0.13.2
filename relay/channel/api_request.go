@@ -534,6 +534,9 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 
 	setCodexChatScope(c, req, info)
 	traceCodexRequest(c, req, info)
+	if err := common2.TrackRelayTransport(c, req); err != nil {
+		return nil, err
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.LogError(c, "do request failed: "+err.Error())
@@ -542,10 +545,14 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	if resp == nil {
 		return nil, errors.New("resp is nil")
 	}
+	common2.RelayHeaders(c, resp.StatusCode)
 	captureCodexUltraMetadata(req, resp, info)
 
-	_ = req.Body.Close()
-	_ = c.Request.Body.Close()
+	// net/http owns req.Body from Do onwards. A transport can finish
+	// reading after final response headers arrive.
+	if c.Request.Body != nil {
+		_ = c.Request.Body.Close()
+	}
 	return resp, nil
 }
 

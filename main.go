@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"fmt"
+	"github.com/QuantumNous/new-api/internal/admission"
 	"log"
 	"net/http"
 	"os"
@@ -149,6 +151,9 @@ func main() {
 	}
 
 	// Initialize HTTP server
+	admissionCtx, stopAdmission := context.WithCancel(context.Background())
+	defer stopAdmission()
+	admission.Start(admissionCtx)
 	server := gin.New()
 	if err := middleware.ConfigureTrustedProxies(server, os.Getenv(middleware.TrustedProxiesEnv)); err != nil {
 		common.SysError("[ingress] event=proxy_config_invalid policy=direct_only")

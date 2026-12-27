@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/internal/admission"
 	"github.com/QuantumNous/new-api/model"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/service"
@@ -31,7 +32,20 @@ func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		var channel *model.Channel
 		channelId, ok := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId)
+		// Gemini derives its model from the URL. Materialize authenticated
+		// text bodies here too so no oversized body reaches pricing.
+		if admission.FromContext(c.Request.Context()) != nil {
+			if _, err := common.GetBodyStorage(c); err != nil {
+				if !abortBodyAdmission(c, err) {
+					abortWithOpenAiMessage(c, http.StatusBadRequest, "请求体无效")
+				}
+				return
+			}
+		}
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
+		if err != nil && abortBodyAdmission(c, err) {
+			return
+		}
 		if err != nil {
 			c.Set(relayFailureReasonKey, "request_invalid")
 			abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
@@ -186,6 +200,9 @@ func getModelFromRequest(c *gin.Context) (*ModelRequest, error) {
 	var modelRequest ModelRequest
 	err := common.UnmarshalBodyReusable(c, &modelRequest)
 	if err != nil {
+		if common.IsRequestBodyTooLargeError(err) || errors.Is(err, admission.ErrCapacity) || errors.Is(err, admission.ErrUser) || errors.Is(err, admission.ErrTooLarge) {
+			return nil, err
+		}
 		return nil, errors.New(i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 	}
 	return &modelRequest, nil

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/admission"
 	"github.com/QuantumNous/new-api/internal/sensitive"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -48,11 +49,12 @@ type readinessChecks struct {
 }
 
 type probeResponse struct {
-	Service string           `json:"service"`
-	Version string           `json:"version"`
-	Status  string           `json:"status"`
-	Reason  string           `json:"reason,omitempty"`
-	Checks  *readinessChecks `json:"checks,omitempty"`
+	Service   string              `json:"service"`
+	Version   string              `json:"version"`
+	Status    string              `json:"status"`
+	Reason    string              `json:"reason,omitempty"`
+	Checks    *readinessChecks    `json:"checks,omitempty"`
+	Admission *admission.Snapshot `json:"body_admission,omitempty"`
 }
 
 type HealthProbes struct {
@@ -204,6 +206,8 @@ func (p *HealthProbes) Ready(c *gin.Context) {
 	}
 
 	status, response := p.readinessResponse(checks)
+	snapshot := admission.Default.Snapshot()
+	response.Admission = &snapshot
 	p.logTransition(c, response)
 	writeProbeResponse(c, status, response)
 }
