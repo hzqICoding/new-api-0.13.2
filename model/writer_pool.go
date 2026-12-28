@@ -18,6 +18,10 @@ import (
 // database, and an explicitly assigned lease. No in-band CREATE/ALTER, no
 // leader election and no unrestricted prepared statements on the raw pool.
 func openWriterDB(dsn string, cfg writerlease.Config) (*gorm.DB, error) {
+	return openWriterDBWithHalt(dsn, cfg, func() { os.Exit(75) })
+}
+
+func openWriterDBWithHalt(dsn string, cfg writerlease.Config, halt func()) (*gorm.DB, error) {
 	if os.Getenv("LOG_SQL_DSN") != "" || strings.TrimSpace(dsn) == "" || !DurableSeatWalletEnabled() {
 		return nil, ErrWriterUnavailable
 	}
@@ -36,14 +40,15 @@ func openWriterDB(dsn string, cfg writerlease.Config) (*gorm.DB, error) {
 	ctl.SetMaxIdleConns(1)
 	success := false
 	ctx, stop := context.WithCancel(context.Background())
+	lease := writerlease.New(ctl, cfg, false)
 	defer func() {
 		if !success {
 			stop()
+			lease.Close()
 			_ = ctl.Close()
 		}
 	}()
-	lease := writerlease.New(ctl, cfg, false)
-	if lease.Start(ctx, func(event string) { common.SysLog("[writer_lease] event=" + event) }, func() { os.Exit(75) }) != nil {
+	if lease.Start(ctx, func(event string) { common.SysLog("[writer_lease] event=" + event) }, halt) != nil {
 		return nil, ErrWriterUnavailable
 	}
 	raw, err := sql.Open("mysql", parsed.FormatDSN())
@@ -64,7 +69,7 @@ func openWriterDB(dsn string, cfg writerlease.Config) (*gorm.DB, error) {
 		return nil, ErrWriterUnavailable
 	}
 	currentWriter.Store(&writerFence{valid: lease.Valid, check: func(ctx context.Context, tx gorm.ConnPool) error { return lease.Assert(ctx, tx) }})
-	stopWriter = func() { stop(); _ = ctl.Close() }
+	stopWriter = func() { stop(); lease.Close(); _ = ctl.Close() }
 	success = true
 	return db, nil
 }

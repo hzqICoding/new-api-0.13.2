@@ -77,7 +77,7 @@ func TestLeaseTakeoverAndDisconnection(t *testing.T) {
 	}
 }
 func TestLeaseRejectIncompleteConfiguration(t *testing.T) {
-	for _, k := range []string{"CARPOOL_WRITER_LEASE_ENABLED", "CARPOOL_WRITER_ID", "CARPOOL_WRITER_EPOCH"} {
+	for _, k := range []string{"CARPOOL_WRITER_LEASE_ENABLED", "CARPOOL_WRITER_ID", "CARPOOL_WRITER_EPOCH", stateEnv} {
 		t.Setenv(k, "")
 	}
 	if _, enabled, e := Environment("local"); e != nil || enabled {
@@ -89,6 +89,10 @@ func TestLeaseRejectIncompleteConfiguration(t *testing.T) {
 	}
 	t.Setenv("CARPOOL_WRITER_LEASE_ENABLED", "true")
 	t.Setenv("CARPOOL_WRITER_EPOCH", "1")
+	if _, _, e := Environment("local"); e == nil {
+		t.Fatal("unbound writer enabled")
+	}
+	t.Setenv(stateEnv, "/run/writer/instance.key")
 	if _, enabled, e := Environment("local"); e != nil || !enabled {
 		t.Fatal("valid config rejected")
 	}

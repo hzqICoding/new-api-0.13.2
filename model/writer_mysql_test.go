@@ -2,7 +2,11 @@ package model
 
 import (
 	"context"
+	"crypto/rand"
+	mysqldriver "github.com/go-sql-driver/mysql"
+	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +29,30 @@ func TestWalletMySQLIsolated(t *testing.T) {
 	}
 	// Only a fresh local schema on the isolated runner may be used.
 	const dsn = "root@tcp(127.0.0.1:13316)/wallet_fixture?parseTime=true&timeout=3s"
+	runWalletMySQL(t, dsn)
+}
+
+func TestWalletMySQLLoopbackV2(t *testing.T) {
+	path := os.Getenv("WRITER_LAB_MYSQL_FILE")
+	if path == "" {
+		t.Skip("dedicated local fixture only")
+	}
+	b, e := os.ReadFile(path)
+	if e != nil || !filepath.IsAbs(path) {
+		t.Fatal("fixture configuration")
+	}
+	dsn := strings.TrimSpace(string(b))
+	cfg, e := mysqldriver.ParseDSN(dsn)
+	if e != nil || cfg.Net != "tcp" || !strings.HasPrefix(cfg.DBName, "writer_fixture_") || cfg.User != "fixture" || cfg.MultiStatements {
+		t.Fatal("not a fixture")
+	}
+	if host, _, e := net.SplitHostPort(cfg.Addr); e != nil || host != "127.0.0.1" {
+		t.Fatal("non-local fixture rejected")
+	}
+	runWalletMySQL(t, dsn)
+}
+
+func runWalletMySQL(t *testing.T, dsn string) {
 	t.Setenv("LOG_SQL_DSN", "")
 	t.Setenv("NEWAPI_DURABLE_SEAT_WALLET_ENABLED", "true")
 	oldBatch := common.BatchUpdateEnabled
@@ -37,15 +65,28 @@ func TestWalletMySQLIsolated(t *testing.T) {
 	defer ctl.Close()
 	var tables int64
 	require.NoError(t, root.Raw("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()").Scan(&tables).Error)
+	// Harness installs the reviewed v2 authority alone, before any business tables.
+	require.EqualValues(t, 1, tables)
+	require.NoError(t, root.Raw("SELECT COUNT(*) FROM carpool_writer_leases").Scan(&tables).Error)
 	require.Zero(t, tables)
-	require.NoError(t, root.Exec("CREATE TABLE carpool_writer_leases(service VARCHAR(32) PRIMARY KEY,holder VARCHAR(64),lease_epoch BIGINT,expires_ms BIGINT,renewals BIGINT,enabled TINYINT,boot_id CHAR(32) NOT NULL) ENGINE=InnoDB").Error)
-	require.NoError(t, root.Exec("INSERT INTO carpool_writer_leases VALUES('new-api','lab',5,9000000000000,0,1,'')").Error)
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	key := filepath.Join(dir, "owner.key")
+	b := make([]byte, 32)
+	rand.Read(b)
+	require.NoError(t, os.WriteFile(key, b, 0600))
+	t.Setenv("CARPOOL_WRITER_INSTANCE_FILE", key)
+	cfg := writerlease.Config{Service: "new-api", Holder: "lab", Epoch: 5}
+	instance, e := writerlease.InstanceID(key, cfg)
+	require.NoError(t, e)
+	require.NoError(t, root.Exec("INSERT INTO carpool_writer_leases (service,holder,lease_epoch,expires_ms,enabled,instance_id) VALUES('new-api','lab',5,0,1,?)", instance).Error)
 	require.NoError(t, root.AutoMigrate(&User{}, &Token{}, &Channel{}, &Log{}, &SeatTransferOperation{}, &Task{}, &Midjourney{}, &QuotaData{}, &AdminQuotaResetOperation{}))
 	require.NoError(t, MigrateSeatWallet(root))
 	require.NoError(t, root.Create(&User{Id: 701, Group: walletTestGroup, Username: "test", Status: common.UserStatusEnabled, Quota: 1000000}).Error)
 	require.NoError(t, root.Create(&Token{Id: 702, Key: "fixture-106-only", UserId: 701, Group: walletTestGroup, Status: common.TokenStatusEnabled, RemainQuota: 300000, UnlimitedQuota: true}).Error)
 	require.NoError(t, root.Create(&Channel{Id: 704, Name: "fixture", Status: 1}).Error)
-	db, err := openWriterDB(dsn, writerlease.Config{Service: "new-api", Holder: "lab", Epoch: 5})
+	halted := make(chan struct{})
+	db, err := openWriterDBWithHalt(dsn, cfg, func() { close(halted) })
 	require.NoError(t, err)
 	old, oldLog := DB, LOG_DB
 	DB, LOG_DB = db, db
@@ -121,10 +162,15 @@ func TestWalletMySQLIsolated(t *testing.T) {
 	report, e = SeatWalletAudit(ctx)
 	require.NoError(t, e)
 	require.Equal(t, SeatWalletReport{Settled: 1, Refunded: 3, SettledQuota: 80000}, report)
-	require.NoError(t, root.Exec("UPDATE carpool_writer_leases SET lease_epoch=6").Error)
+	require.NoError(t, root.Exec("UPDATE carpool_writer_leases SET enabled=0").Error)
 	op.ID = strings.Repeat("c", 64)
 	if BeginSeatWallet(ctx, op) == nil {
 		t.Fatal("stale generation allowed")
+	}
+	select {
+	case <-halted:
+	case <-time.After(time.Second):
+		t.Fatal("revocation did not hard-stop wallet")
 	}
 	var left int64
 	require.NoError(t, root.Raw("SELECT quota FROM users WHERE id=701").Scan(&left).Error)

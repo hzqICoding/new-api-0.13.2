@@ -35,11 +35,11 @@ func Environment(service string) (Config, bool, error) {
 	enabled := os.Getenv("CARPOOL_WRITER_LEASE_ENABLED")
 	owner := os.Getenv("CARPOOL_WRITER_ID")
 	epoch := os.Getenv("CARPOOL_WRITER_EPOCH")
-	if (enabled == "" || enabled == "false") && owner == "" && epoch == "" {
+	if (enabled == "" || enabled == "false") && owner == "" && epoch == "" && os.Getenv(stateEnv) == "" {
 		return Config{}, false, nil
 	}
 	n, err := strconv.ParseInt(epoch, 10, 64)
-	if enabled != "true" || !safeName.MatchString(owner) || !safeName.MatchString(service) || n <= 0 || err != nil {
+	if enabled != "true" || os.Getenv(stateEnv) == "" || !safeName.MatchString(owner) || !safeName.MatchString(service) || n <= 0 || err != nil {
 		return Config{}, false, ErrStopped
 	}
 	return Config{service, owner, n}, true, nil
@@ -54,34 +54,87 @@ type Guard struct {
 	boundary       atomic.Pointer[time.Time]
 	stopped        atomic.Bool
 	clockSQL, lock string
+	bound          bool
+	instancePath   string
+	instance       *instance
+	done           chan struct{}
 }
 
 func New(db *sql.DB, cfg Config, sqliteLab bool) *Guard {
-	// A second live process with a copied node identity must not share
-	// this generation. Only the takeover transaction may clear boot_id.
+	// Production requires an out-of-band instance commitment and an
+	// exclusive kernel lock. The legacy unbound path is for SQLite tests.
 	var boot [16]byte
 	rand.Read(boot[:])
-	g := &Guard{boot: hex.EncodeToString(boot[:]), cfg: cfg, db: db, now: time.Now, clockSQL: mysqlNow, lock: " LOCK IN SHARE MODE"}
+	path := os.Getenv(stateEnv)
+	g := &Guard{
+		boot: hex.EncodeToString(boot[:]), cfg: cfg, db: db, now: leaseTime,
+		bound: !sqliteLab || path != "", instancePath: path, done: make(chan struct{}),
+		clockSQL: mysqlNow, lock: " LOCK IN SHARE MODE",
+	}
 	if sqliteLab {
 		g.clockSQL = sqliteNow
 		g.lock = ""
 	}
 	return g
 }
-func (g *Guard) Valid() bool {
-	if g == nil {
-		return true
-	}
-	p := g.boundary.Load()
-	if p == nil || g.stopped.Load() {
-		return false
-	}
-	if !g.now().Before(*p) {
-		g.stopped.Store(true)
-		return false
-	}
-	return true
+
+const LocalSafetyMargin = 15 * time.Second
+
+// LocalEligible only applies to the enrolled, TTL-protected SQLite writer.
+// It is never a substitute for checking wallet transactions or external calls.
+func (g *Guard) LocalEligible() bool {
+	return g != nil && g.bound && g.cfg.Service == "codex2api" && g.cfg.Holder != "maintenance-only"
 }
+
+func (g *Guard) Valid() bool      { return g == nil || g.remaining(0) }
+func (g *Guard) LocalReady() bool { return g.LocalEligible() && g.remaining(LocalSafetyMargin) }
+
+func (g *Guard) remaining(margin time.Duration) bool {
+	for {
+		p := g.boundary.Load()
+		if p == nil || g.stopped.Load() {
+			return false
+		}
+		now := g.now()
+		// A goroutine may have been descheduled across multiple renewals.
+		if p != g.boundary.Load() {
+			continue
+		}
+		if now.IsZero() || !now.Before(*p) {
+			g.Stop()
+			return false
+		}
+		return p.Sub(now) >= margin && !g.stopped.Load()
+	}
+}
+
+// The authority trigger supplies the new expiry. Without that trigger the
+// sentinel cannot pass the in-transaction readback, so the UPDATE rolls back.
+// No ordinary renewal can revive an expired process. Only a new process
+// holding the original host file can replace the old boot within this epoch.
+func (g *Guard) update(c context.Context, tx *sql.Tx, first bool) (sql.Result, error) {
+	if !g.bound {
+		boot := g.boot
+		if first {
+			boot = ""
+		}
+		return tx.ExecContext(c, "UPDATE carpool_writer_leases SET boot_id=?, expires_ms="+g.clockSQL+"+60000, renewals=renewals+1 WHERE boot_id=? AND service=? AND holder=? AND lease_epoch=? AND expires_ms>"+g.clockSQL+" AND enabled=1", g.boot, boot, g.cfg.Service, g.cfg.Holder, g.cfg.Epoch)
+	}
+	q := "UPDATE carpool_writer_leases SET boot_id=?, expires_ms=0, renewals=renewals+1 WHERE service=? AND holder=? AND lease_epoch=? AND instance_id=? AND enabled=1 AND "
+	args := []any{g.boot, g.cfg.Service, g.cfg.Holder, g.cfg.Epoch, g.instance.binding}
+	if first {
+		q += "((boot_id='' AND renewals=0 AND expires_ms>" + g.clockSQL + ")"
+		if g.cfg.Holder != "maintenance-only" {
+			q += " OR (length(boot_id)=32 AND renewals>0)"
+		}
+		q += ")"
+	} else {
+		q += "boot_id=? AND expires_ms>" + g.clockSQL
+		args = append(args, g.boot)
+	}
+	return tx.ExecContext(c, q, args...)
+}
+
 func (g *Guard) Renew(ctx context.Context) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -90,8 +143,17 @@ func (g *Guard) Renew(ctx context.Context) error {
 	}
 	before := g.boundary.Load()
 	start := g.now()
-	if before != nil && !g.Valid() {
+	if start.IsZero() || before != nil && !g.Valid() {
+		g.Stop()
 		return ErrStopped
+	}
+	if g.bound && g.instance == nil {
+		identity, err := openInstance(g.instancePath, g.cfg)
+		if err != nil {
+			g.Stop()
+			return ErrStopped
+		}
+		g.instance = identity
 	}
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -102,35 +164,62 @@ func (g *Guard) Renew(ctx context.Context) error {
 	defer tx.Rollback()
 	// The deadline supplied by the DB uses its own clock. A delayed reply
 	// never grants a fresh 60 seconds starting from the receipt of that reply.
-	owner := g.boot
-	if before == nil {
-		owner = ""
-	}
-	stmt := "UPDATE carpool_writer_leases SET boot_id=?, expires_ms=" + g.clockSQL + "+60000, renewals=renewals+1 WHERE boot_id=? AND service=? AND holder=? AND lease_epoch=? AND expires_ms>" + g.clockSQL + " AND enabled=1"
-	res, e := tx.ExecContext(c, stmt, g.boot, owner, g.cfg.Service, g.cfg.Holder, g.cfg.Epoch)
+	res, e := g.update(c, tx, before == nil)
 	if e != nil {
+		if errors.Is(e, sql.ErrNoRows) {
+			g.Stop()
+		}
 		return ErrStopped
 	}
 	n, e := res.RowsAffected()
 	if e != nil || n != 1 {
 		if e == nil {
-			g.stopped.Store(true)
+			g.Stop()
 		}
 		return ErrStopped
 	}
 	until := start.Add(TTL)
-	if !g.now().Before(until) || before != nil && !g.Valid() {
+	if g.bound {
+		// Require the actual database grant, not just one affected row. An
+		// absent trigger or a stale TTL policy must never authorize 60 s of
+		// local work. Count from before the request, never from its reply.
+		var remaining int64
+		q, args := g.query("expires_ms - " + g.clockSQL)
+		err := tx.QueryRowContext(c, q, args...).Scan(&remaining)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && remaining < (TTL-Renewal).Milliseconds()) {
+			g.Stop()
+		}
+		if err != nil || g.stopped.Load() {
+			return ErrStopped
+		}
+		until = start.Add(time.Duration(min(remaining, TTL.Milliseconds())) * time.Millisecond)
+	}
+	if !g.within(until) || before != nil && !g.Valid() {
 		return ErrStopped
 	}
-	if tx.Commit() != nil || g.stopped.Load() || !g.now().Before(until) || before != nil && !g.Valid() {
+	if tx.Commit() != nil || g.stopped.Load() || !g.within(until) || before != nil && !g.Valid() {
 		return ErrStopped
 	}
 	g.boundary.Store(&until)
+	if !g.Valid() {
+		return ErrStopped
+	}
 	return nil
 }
 
-func (g *Guard) Query() (string, []any) {
-	return "SELECT lease_epoch FROM carpool_writer_leases WHERE service=? AND holder=? AND lease_epoch=? AND boot_id=? AND enabled=1 AND expires_ms>" + g.clockSQL + g.lock, []any{g.cfg.Service, g.cfg.Holder, g.cfg.Epoch, g.boot}
+func (g *Guard) within(until time.Time) bool {
+	now := g.now()
+	return !now.IsZero() && now.Before(until)
+}
+
+func (g *Guard) query(projection string) (string, []any) {
+	q := "SELECT " + projection + " FROM carpool_writer_leases WHERE service=? AND holder=? AND lease_epoch=? AND boot_id=? AND enabled=1 AND expires_ms>" + g.clockSQL
+	args := []any{g.cfg.Service, g.cfg.Holder, g.cfg.Epoch, g.boot}
+	if g.bound {
+		q += " AND instance_id=?"
+		args = append(args, g.instance.binding)
+	}
+	return q + g.lock, args
 }
 
 type RowQuerier interface {
@@ -138,14 +227,14 @@ type RowQuerier interface {
 }
 
 func (g *Guard) Assert(ctx context.Context, tx RowQuerier) error {
-	if !g.Valid() {
+	if g == nil || !g.Valid() || ctx.Err() != nil {
 		return ErrStopped
 	}
-	q, args := g.Query()
+	q, args := g.query("lease_epoch")
 	var n int64
 	e := tx.QueryRowContext(ctx, q, args...).Scan(&n)
-	if errors.Is(e, sql.ErrNoRows) {
-		g.stopped.Store(true)
+	if errors.Is(e, sql.ErrNoRows) || (e == nil && n != g.cfg.Epoch) {
+		g.Stop()
 	}
 	if e != nil || n != g.cfg.Epoch || !g.Valid() {
 		return ErrStopped
@@ -153,9 +242,9 @@ func (g *Guard) Assert(ctx context.Context, tx RowQuerier) error {
 	return nil
 }
 
-// Pin is owned by the SQLite operation, not by the caller's HTTP
-// context. Context cancellation must not release the MySQL lock before
-// the synchronous operation has returned and the final check has run.
+// Pin is for external operations and the strict legacy test path.
+// Its SQL lock lifetime is independent of the caller's HTTP cancellation.
+// Enrolled SQLite traffic never consumes a pin.
 type Pin struct {
 	*sql.Tx
 	conn  *sql.Conn
@@ -178,7 +267,7 @@ func (p *Pin) Recheck() error {
 }
 
 func (g *Guard) LockExternal(ctx context.Context) (*Pin, error) {
-	if !g.Valid() || ctx.Err() != nil {
+	if g == nil || !g.Valid() || ctx.Err() != nil {
 		return nil, ErrStopped
 	}
 	acquire, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -201,9 +290,13 @@ func (g *Guard) LockExternal(ctx context.Context) (*Pin, error) {
 	return pin, nil
 }
 
-// A control-plane failure *after* a local write is ambiguous. Fence this
-// process and require reconciliation instead of attempting the write again.
-func (g *Guard) Stop() { g.stopped.Store(true) }
+// Only proven loss or expiry is terminal. A failed network round-trip
+// neither advances the deadline nor gives the caller a new permission.
+func (g *Guard) Stop() {
+	if g.stopped.CompareAndSwap(false, true) && g.done != nil {
+		close(g.done)
+	}
+}
 
 func notify(log func(string), event string) {
 	done := make(chan struct{})
@@ -216,7 +309,11 @@ func notify(log func(string), event string) {
 	}
 }
 func (g *Guard) Start(ctx context.Context, log func(string), halt func()) error {
+	if log == nil || halt == nil || ctx.Err() != nil {
+		return ErrStopped
+	}
 	if g.Renew(ctx) != nil {
+		g.Close()
 		return ErrStopped
 	}
 	go func() {
@@ -226,6 +323,9 @@ func (g *Guard) Start(ctx context.Context, log func(string), halt func()) error 
 		for {
 			select {
 			case <-ctx.Done():
+				g.Stop()
+				return
+			case <-g.done:
 				return
 			case <-ticker.C:
 				e := g.Renew(ctx)
@@ -256,8 +356,11 @@ func (g *Guard) Start(ctx context.Context, log func(string), halt func()) error 
 			timer := time.NewTimer(d)
 			select {
 			case <-ctx.Done():
+				g.Stop()
 				timer.Stop()
 				return
+			case <-g.done:
+				timer.Stop()
 			case <-timer.C:
 			}
 		}
