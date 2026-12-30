@@ -12,12 +12,14 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/seatpace"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/gin-gonic/gin"
 )
 
 // PerformanceStats 性能统计信息
 type PerformanceStats struct {
+	SeatPacing seatpace.Stats `json:"seat_pacing"`
 	// 缓存统计
 	CacheStats common.DiskCacheStats `json:"cache_stats"`
 	// 系统内存统计
@@ -121,6 +123,7 @@ func GetPerformanceStats(c *gin.Context) {
 
 	stats := PerformanceStats{
 		CacheStats: cacheStats,
+		SeatPacing: seatpace.Default.Snapshot(),
 		MemoryStats: MemoryStats{
 			Alloc:        memStats.Alloc,
 			TotalAlloc:   memStats.TotalAlloc,

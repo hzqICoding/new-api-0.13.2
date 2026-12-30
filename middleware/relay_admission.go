@@ -146,7 +146,8 @@ func readRelayIdentity(c *gin.Context, key string, specific bool, channel string
 func RelayTokenAuth() gin.HandlerFunc {
 	legacy := TokenAuth()
 	return func(c *gin.Context) {
-		if !RelayBodyAdmissionRoute(c) {
+		text := RelayBodyAdmissionRoute(c)
+		if !text && (!relayPacer.Enabled() || !billableRelay(c)) {
 			legacy(c)
 			return
 		}
@@ -159,13 +160,17 @@ func RelayTokenAuth() gin.HandlerFunc {
 		if identity == nil {
 			return
 		}
+		if !text && !relayPacer.Targets(identity.user.Id, identity.pacingGroup()) {
+			legacy(c)
+			return
+		}
 		c.Set(pendingRelayIdentityKey, identity)
 		c.Next()
 	}
 }
 
 // PlaygroundRelayAdmission runs after session authentication. The playground
-// does not participate in the per-token relay concurrency queue.
+// retains its legacy policy unless explicitly enrolled for enforcement.
 func PlaygroundRelayAdmission() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.GetBool("use_access_token") {
@@ -184,7 +189,9 @@ func PlaygroundRelayAdmission() gin.HandlerFunc {
 	}
 }
 
-func revalidateRelayIdentity(c *gin.Context, original *relayIdentity) bool {
+// The first pass after pacing must not publish credentials into Gin.
+// Only the locked second pass may install the current user/token snapshot.
+func revalidateRelayIdentity(c *gin.Context, original *relayIdentity, publish bool) bool {
 	if original.token == nil {
 		user := readRelayCaller(c, original.user.Id)
 		if user == nil {
@@ -198,7 +205,9 @@ func revalidateRelayIdentity(c *gin.Context, original *relayIdentity) bool {
 			abortSeatTransferRequest(c)
 			return false
 		}
-		user.ToBaseUser().WriteContext(c)
+		if publish {
+			user.ToBaseUser().WriteContext(c)
+		}
 		return true
 	}
 	fresh := readRelayIdentity(c, original.token.Key, original.specific, original.channel, false)
@@ -211,16 +220,23 @@ func revalidateRelayIdentity(c *gin.Context, original *relayIdentity) bool {
 		abortSeatTransferRequest(c)
 		return false
 	}
+	if !publish {
+		return true
+	}
 	// A managed wallet is read within same-process seat protection. The actual
 	// price (including free models), floor, and exclusive upgrade remain with billing.
 	if fresh.managedWallet() {
-		if _, err := model.ReadRelaySeatWallet(c.Request.Context(), fresh.user.Id); err != nil {
+		quota, err := model.ReadRelaySeatWallet(c.Request.Context(), fresh.user.Id)
+		if err != nil {
 			if c.Request.Context().Err() != nil {
 				c.Abort()
 			} else {
 				abortWithOpenAiMessage(c, http.StatusInternalServerError, common.TranslateMessage(c, i18n.MsgDatabaseError))
 			}
 			return false
+		}
+		if d, ok := pacingDecision(c); ok && d.Enforced && d.Tier > 0 {
+			fresh.user.Quota = quota
 		}
 	}
 	fresh.user.ToBaseUser().WriteContext(c)
@@ -248,6 +264,9 @@ func (l *carpoolLimiter) jointDeadline(scheduler *admission.Scheduler, started t
 			}
 		})
 	}
+	if scheduler == nil {
+		return deadline
+	}
 	cfg := scheduler.Config()
 	if cfg.Mode == admission.Enforce && declared > int64(cfg.ThresholdMiB)*admission.MiB {
 		bodyDeadline := started.Add(min(cfg.Wait, 20*time.Second))
@@ -261,6 +280,20 @@ func (l *carpoolLimiter) jointDeadline(scheduler *admission.Scheduler, started t
 func (l *carpoolLimiter) jointRelayAdmission(c *gin.Context, scheduler *admission.Scheduler, identity *relayIdentity, seatLimit bool) {
 	ctx := c.Request.Context()
 	userID := identity.user.Id
+	// Only the first entry waits. Retries after a reset / a busy seat must
+	// neither repay pacing nor extend the existing admission deadline.
+	if !paceRelay(c, identity) {
+		return
+	}
+	if d, ok := pacingDecision(c); ok && d.Enforced {
+		seatLimit = true
+		if d.Tier > 0 && !revalidateRelayIdentity(c, identity, false) {
+			return
+		}
+	}
+	if !RelayBodyAdmissionRoute(c) {
+		scheduler = nil
+	}
 	declared := bodyAdmissionLength(c)
 	started := l.now()
 	deadline := l.jointDeadline(scheduler, started, userID, declared, seatLimit)
@@ -276,7 +309,11 @@ func (l *carpoolLimiter) jointRelayAdmission(c *gin.Context, scheduler *admissio
 			c.Abort()
 			return
 		}
-		ticket, err := scheduler.Acquire(ctx, userID, declared, deadline)
+		var ticket *admission.Ticket
+		var err error
+		if scheduler != nil {
+			ticket, err = scheduler.Acquire(ctx, userID, declared, deadline)
+		}
 		if err != nil {
 			if ticket != nil {
 				ticket.Close()
@@ -360,7 +397,7 @@ func (l *carpoolLimiter) tryJointRelay(c *gin.Context, identity *relayIdentity, 
 			return false, false
 		}
 	}
-	if !revalidateRelayIdentity(c, identity) {
+	if !revalidateRelayIdentity(c, identity, true) {
 		return false, false
 	}
 	if c.Request.Context().Err() != nil {

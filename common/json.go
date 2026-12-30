@@ -3,8 +3,23 @@ package common
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 )
+
+// UnmarshalStrict is for operator-controlled configuration. Reject trailing
+// documents and unknown fields instead of silently enabling default values.
+func UnmarshalStrict(data []byte, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(v); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return errors.New("trailing configuration data")
+	}
+	return nil
+}
 
 func Unmarshal(data []byte, v any) error {
 	return json.Unmarshal(data, v)

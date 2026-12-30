@@ -155,6 +155,7 @@ func main() {
 	admissionCtx, stopAdmission := context.WithCancel(context.Background())
 	defer stopAdmission()
 	admission.Start(admissionCtx)
+	middleware.StartSeatPacing(admissionCtx)
 	service.StartSeatUsage(admissionCtx)
 	server := gin.New()
 	server.Use(func(c *gin.Context) {

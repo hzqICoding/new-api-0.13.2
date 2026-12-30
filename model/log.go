@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/seatpace"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/types"
+	"maps"
 
 	"github.com/gin-gonic/gin"
 
@@ -223,6 +225,19 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 func BuildConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) *Log {
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
+	if c != nil {
+		if raw, ok := c.Get(seatpace.ContextKey); ok {
+			if d, ok := raw.(seatpace.Decision); ok && d.Tier > 0 {
+				fields := make(map[string]any, len(params.Other)+2)
+				maps.Copy(fields, params.Other)
+				fields["pacing_tier"] = d.Tier
+				if d.ActualMS > 0 {
+					fields["pacing_ms"] = d.ActualMS
+				}
+				params.Other = fields
+			}
+		}
+	}
 	otherStr := common.MapToJsonStr(params.Other)
 	// 判断是否需要记录 IP
 	needRecordIp := false
