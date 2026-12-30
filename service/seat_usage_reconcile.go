@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/shopspring/decimal"
 )
 
@@ -27,34 +28,39 @@ type usageKey struct {
 	RequestID string `json:"newapi_request_id"`
 }
 type c2Usage struct {
-	Input     *int64 `json:"input_tokens"`
-	Output    *int64 `json:"output_tokens"`
-	Total     *int64 `json:"total_tokens"`
-	Cached    *int64 `json:"cached_tokens"`
-	Write5    *int64 `json:"cache_write_5m_tokens"`
-	Write1    *int64 `json:"cache_write_1h_tokens"`
-	Reasoning *int64 `json:"reasoning_tokens"`
-	Included  bool   `json:"reasoning_in_output"`
-	Tier      string `json:"service_tier"`
-	Source    string `json:"source"`
+	WebSearchCalls     *int64 `json:"web_search_calls"`
+	WebSearchDoneCalls *int64 `json:"web_search_done_calls"`
+	Input              *int64 `json:"input_tokens"`
+	Output             *int64 `json:"output_tokens"`
+	Total              *int64 `json:"total_tokens"`
+	Cached             *int64 `json:"cached_tokens"`
+	Write5             *int64 `json:"cache_write_5m_tokens"`
+	Write1             *int64 `json:"cache_write_1h_tokens"`
+	Reasoning          *int64 `json:"reasoning_tokens"`
+	Included           bool   `json:"reasoning_in_output"`
+	Tier               string `json:"service_tier"`
+	Source             string `json:"source"`
 }
 type c2Part struct {
-	ID            string   `json:"c2_request_id"`
-	Round         *int     `json:"round"`
-	Seq           *int     `json:"upstream_seq"`
-	AccountID     *int64   `json:"account_id"`
-	Model         string   `json:"model"`
-	Protocol      string   `json:"protocol"`
-	Forwarded     *bool    `json:"forwarded"`
-	Terminal      string   `json:"terminal"`
-	Settled       bool     `json:"settled"`
-	Complete      bool     `json:"complete"`
-	Authoritative bool     `json:"authoritative"`
-	Free          *bool    `json:"explicit_no_charge"`
-	At            int64    `json:"completed_at_ms"`
-	Usage         *c2Usage `json:"usage"`
+	RequestedModel string   `json:"requested_model"`
+	EffectiveModel string   `json:"effective_model"`
+	ID             string   `json:"c2_request_id"`
+	Round          *int     `json:"round"`
+	Seq            *int     `json:"upstream_seq"`
+	AccountID      *int64   `json:"account_id"`
+	Model          string   `json:"model"`
+	Protocol       string   `json:"protocol"`
+	Forwarded      *bool    `json:"forwarded"`
+	Terminal       string   `json:"terminal"`
+	Settled        bool     `json:"settled"`
+	Complete       bool     `json:"complete"`
+	Authoritative  bool     `json:"authoritative"`
+	Free           *bool    `json:"explicit_no_charge"`
+	At             int64    `json:"completed_at_ms"`
+	Usage          *c2Usage `json:"usage"`
 }
 type usageRoot struct {
+	RejectionCode string `json:"rejection_code,omitempty"`
 	usageKey
 	ID       string   `json:"c2_request_id"`
 	Protocol string   `json:"protocol"`
@@ -128,6 +134,72 @@ func queryUsage(ctx context.Context, cfg usageSettings, batch []model.SeatUsageB
 var nondeterministicPrice = regexp.MustCompile(`(?i)\b(header|param|hour|minute|weekday|month|day)\s*\(`)
 var tierPrice = regexp.MustCompile(`\bparam\s*\(\s*["']service_tier["']\s*\)`)
 
+// The billing model is the immutable NewAPI snapshot. Accept an account
+// mapping only when C2 attests the exact route pair. A dated release may
+// resolve its base name, but unrelated model families are never equivalent.
+func usageModelMatches(a model.SeatUsageAttempt, p c2Part) bool {
+	if p.Model == "" || a.UpstreamModel == "" {
+		return false
+	}
+	if p.RequestedModel == "" {
+		return p.EffectiveModel == "" && p.Model == a.UpstreamModel
+	}
+	request := a.UpstreamModel
+	if a.Protocol == "compact" && strings.HasSuffix(request, "-openai-compact") && !strings.EqualFold(request, p.RequestedModel) {
+		request = strings.TrimSuffix(request, "-openai-compact")
+	}
+	if !strings.EqualFold(request, p.RequestedModel) {
+		return false
+	}
+	sent := p.EffectiveModel
+	if sent == "" {
+		sent = p.RequestedModel
+	}
+	if strings.EqualFold(sent, p.Model) {
+		return true
+	}
+	base := strings.TrimSuffix(sent, "-latest")
+	if base == "" {
+		return false
+	}
+	if strings.EqualFold(base, p.Model) {
+		return true
+	}
+	if !strings.HasPrefix(p.Model, base+"-") {
+		return false
+	}
+	_, e := time.Parse("2006-01-02", strings.TrimPrefix(p.Model, base+"-"))
+	return e == nil
+}
+
+func usageSearchFee(a model.SeatUsageAttempt, snap frozenUsagePrice, u *c2Usage, other map[string]any) (decimal.Decimal, bool) {
+	calls, done := u.WebSearchCalls, u.WebSearchDoneCalls
+	if calls != nil && (*calls < 0 || *calls > 4096) || done != nil && (calls == nil || *done < 0 || *done > *calls) {
+		return decimal.Zero, false
+	}
+	web := snap.WebSearch
+	if web == nil {
+		return decimal.Zero, calls == nil || *calls == 0
+	}
+	if calls != nil && *calls == 0 {
+		return decimal.Zero, true
+	}
+	if web.Price == nil || *web.Price < 0 || math.IsNaN(*web.Price) || math.IsInf(*web.Price, 0) {
+		return decimal.Zero, false
+	}
+	if *web.Price == 0 {
+		return decimal.Zero, true
+	}
+	if calls == nil || done == nil || *done != *calls || !web.StreamPreview || a.Protocol != "responses" || web.PerUnit <= 0 {
+		return decimal.Zero, false
+	}
+	other["web_search_call_count"] = *calls
+	other["web_search_price"] = *web.Price
+	fee := decimal.NewFromFloat(*web.Price).Mul(decimal.NewFromInt(*calls)).Div(decimal.NewFromInt(1000)).
+		Mul(decimal.NewFromFloat(snap.Price.GroupRatioInfo.GroupRatio)).Mul(decimal.NewFromFloat(web.PerUnit))
+	return fee, !fee.GreaterThan(decimal.NewFromInt(model.MaxSeatWalletOperationQuota))
+}
+
 // Never feed a stored customer body to the expression VM. Request-dependent
 // rules outside the explicitly captured service_tier stay pending.
 func priceUsage(a model.SeatUsageAttempt, u *c2Usage) (model.Log, bool) {
@@ -173,6 +245,10 @@ func priceUsage(a model.SeatUsageAttempt, u *c2Usage) (model.Log, bool) {
 	cost := 0
 	other := map[string]any{"seat_usage_version": 1, "cache_tokens": *u.Cached, "service_tier": actual, "group_ratio": group.GroupRatio, "reasoning_tokens": *u.Reasoning}
 	group.AddCarpoolLogFields(other)
+	fee, ok := usageSearchFee(a, snap, u, other)
+	if !ok {
+		return log, false
+	}
 	if s := snap.Tier; s != nil {
 		if s.BillingMode != "tiered_expr" || s.ModelName != a.ModelName || s.ExprHash != billingexpr.ExprHashString(s.ExprString) || s.ExprVersion != 1 || s.GroupRatio != group.GroupRatio || s.QuotaPerUnit <= 0 || nondeterministicPrice.MatchString(tierPrice.ReplaceAllString(s.ExprString, "")) {
 			return log, false
@@ -190,13 +266,20 @@ func priceUsage(a model.SeatUsageAttempt, u *c2Usage) (model.Log, bool) {
 			return log, false
 		}
 		cost = tiered.ActualQuotaAfterGroup
+		if !fee.IsZero() {
+			// composeTieredTextQuota adds the surcharge before the only rounding pass.
+			if tiered.ActualQuotaBeforeGroup < 0 || tiered.ActualQuotaBeforeGroup*s.GroupRatio > float64(model.MaxSeatWalletOperationQuota) {
+				return log, false
+			}
+			cost = composeTieredTextQuota(&relaycommon.RelayInfo{TieredBillingSnapshot: s}, textQuotaSummary{ToolCallSurchargeQuota: fee}, cost, &tiered)
+		}
 		other["billing_mode"], other["matched_tier"], other["billing_expr_hash"] = s.BillingMode, tiered.MatchedTier, s.ExprHash
 	} else {
 		p := snap.Price
 		if p.ModelRatio <= 0 || p.CompletionRatio <= 0 || p.CacheRatio < 0 {
 			return log, false
 		}
-		raw := decimal.NewFromInt(*u.Input - *u.Cached).Add(decimal.NewFromInt(*u.Cached).Mul(decimal.NewFromFloat(p.CacheRatio))).Add(decimal.NewFromInt(*u.Output).Mul(decimal.NewFromFloat(p.CompletionRatio))).Mul(decimal.NewFromFloat(p.ModelRatio)).Mul(decimal.NewFromFloat(group.GroupRatio)).Round(0)
+		raw := decimal.NewFromInt(*u.Input - *u.Cached).Add(decimal.NewFromInt(*u.Cached).Mul(decimal.NewFromFloat(p.CacheRatio))).Add(decimal.NewFromInt(*u.Output).Mul(decimal.NewFromFloat(p.CompletionRatio))).Mul(decimal.NewFromFloat(p.ModelRatio)).Mul(decimal.NewFromFloat(group.GroupRatio)).Add(fee).Round(0)
 		if raw.GreaterThan(decimal.NewFromInt(model.MaxSeatWalletOperationQuota)) {
 			return log, false
 		}
@@ -240,7 +323,7 @@ func decideUsage(b model.SeatUsageBatch, results map[usageKey]usageRoot) model.S
 		if *part.Free && !*part.Forwarded && part.Terminal == "not_forwarded" && *part.Seq == 0 && part.Usage == nil {
 			continue
 		}
-		if *part.Free || !*part.Forwarded || part.Terminal != "completed" || *part.Seq != 1 || *part.AccountID <= 0 || part.Model != a.UpstreamModel || (part.Protocol != "chat" && part.Protocol != "responses" && part.Protocol != "compact") || decision.Disposition == model.WalletSettled {
+		if *part.Free || !*part.Forwarded || part.Terminal != "completed" || *part.Seq != 1 || *part.AccountID <= 0 || !usageModelMatches(a, part) || (part.Protocol != "chat" && part.Protocol != "responses" && part.Protocol != "compact") || decision.Disposition == model.WalletSettled {
 			return pending
 		}
 		entry, ok := priceUsage(a, part.Usage)

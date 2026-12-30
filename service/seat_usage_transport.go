@@ -15,9 +15,11 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/tidwall/gjson"
 )
@@ -180,6 +182,7 @@ type frozenUsagePrice struct {
 	Tier        *billingexpr.BillingSnapshot
 	ServiceTier string
 	ExtraMeters bool
+	WebSearch   *webSearchSnapshot
 	Automatic   bool // frozen dispatch policy; shadow observations never authorize later posting
 }
 
@@ -201,27 +204,52 @@ func usageTierClass(value string) string {
 	return ""
 }
 
-func tokenOnlyTools(tools gjson.Result) bool {
+// Declaration alone is not a meter. Use pointers to distinguish a known
+// zero price/count from an absent legacy field.
+type webSearchSnapshot struct {
+	Price         *float64
+	PerUnit       float64
+	StreamPreview bool
+}
+
+func freezeTools(tools gjson.Result, info *relaycommon.RelayInfo, snap *frozenUsagePrice) bool {
 	if !tools.Exists() {
 		return true
 	}
 	if !tools.IsArray() {
 		return false
 	}
-	ok := true
+	ok, web, preview := true, false, false
 	tools.ForEach(func(_, item gjson.Result) bool {
 		if !item.IsObject() {
 			ok = false
 			return false
 		}
 		switch item.Get("type").String() {
-		case "function", "custom", "local_shell":
+		case "web_search":
+			web = true
+		case dto.BuildInToolWebSearchPreview:
+			preview = true
+		case "shell":
+			// A hosted environment can incur separate fees.
+			if env := item.Get("environment"); env.Exists() && env.Get("type").String() != "local" {
+				ok = false
+			}
+		case "function", "custom", "local_shell", "apply_patch":
 		// Executed locally by the client. Never retain names, grammars or arguments.
 		default:
 			ok = false
 		}
 		return ok
 	})
+	if web || preview {
+		// Responses has one billable search meter in text_quota.go. The
+		// web_search price used by Claude is not the OpenAI Responses meter.
+		price := operation_setting.GetToolPriceForModel(dto.BuildInToolWebSearchPreview, info.OriginModelName)
+		// The stream handler increments only the preview counter for item.done.
+		counted := info.IsStream && preview && info.ResponsesUsageInfo != nil && info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolWebSearchPreview] != nil
+		snap.WebSearch = &webSearchSnapshot{Price: &price, PerUnit: common.QuotaPerUnit, StreamPreview: counted}
+	}
 	return ok
 }
 
@@ -238,7 +266,7 @@ func freezeUsagePrice(info *relaycommon.RelayInfo, automatic bool) (string, erro
 				snap.ServiceTier = tier.String()
 			}
 		}
-		if !tokenOnlyTools(fields[1]) || fields[2].Exists() || fields[3].Exists() {
+		if !freezeTools(fields[1], info, &snap) || fields[2].Exists() || fields[3].Exists() {
 			snap.ExtraMeters = true
 		}
 	}
