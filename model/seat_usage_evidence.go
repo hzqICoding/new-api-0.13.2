@@ -67,46 +67,100 @@ type SeatUsageBatch struct {
 	Attempts []SeatUsageAttempt
 }
 
+// First checks and backoff have independent attempt budgets. A positive
+// userID remains the existing pre-reset priority path, regardless of backoff.
 func DueSeatUsage(ctx context.Context, userID int) ([]SeatUsageBatch, error) {
+	return dueSeatUsage(ctx, userID, false)
+}
+func RetrySeatUsage(ctx context.Context) ([]SeatUsageBatch, error) {
+	return dueSeatUsage(ctx, 0, true)
+}
+
+func dueSeatUsage(ctx context.Context, userID int, retry bool) ([]SeatUsageBatch, error) {
 	db, err := walletDB(ctx)
 	if err != nil {
 		return nil, err
 	}
 	q := db.Where("due_at > 0 AND due_at <= ?", time.Now().Unix())
 	if userID > 0 {
-		// The priority pass checks still-open operations before closing a
-		// seat. Do not let routine shadow work hide a delayed receipt.
 		q = db.Where("user_id = ? AND due_at > 0 AND operation_id IN (?)", userID, db.Model(&SeatWalletOperation{}).Select("id").Where("user_id = ? AND state IN ?", userID, []string{WalletDispatching, WalletUnknown, WalletAccepted}))
+	} else if retry {
+		q = q.Where("check_count > 0")
+	} else {
+		q = q.Where("check_count = 0")
 	}
+	// Fetch metadata first; never page an operation's attempts across C2 calls.
+	// Avoid an extra two round trips per pending transaction on the remote DB.
+	const limit = 100
 	var due []SeatUsageAttempt
-	if err = q.Select("operation_id").Order("due_at ASC,id ASC").Limit(100).Find(&due).Error; err != nil {
+	if err = q.Select("operation_id").Order("due_at ASC,id ASC").Limit(limit).Find(&due).Error; err != nil || len(due) == 0 {
 		return nil, err
 	}
-	seen := map[string]bool{}
-	var batch []SeatUsageBatch
-	remaining := 100
-	for _, row := range due {
-		if seen[row.OperationID] {
-			continue
+	ids := make([]string, 0, len(due))
+	seen := make(map[string]bool)
+	for _, r := range due {
+		if !seen[r.OperationID] {
+			ids = append(ids, r.OperationID)
+			seen[r.OperationID] = true
 		}
-		seen[row.OperationID] = true
-		var item SeatUsageBatch
-		if err = db.Where("id = ?", row.OperationID).Take(&item.Wallet).Error; err != nil {
-			return nil, err
-		}
-		if usageInFlight(&item.Wallet) {
-			continue
-		}
-		if err = db.Where("operation_id = ?", row.OperationID).Order("dispatch_version ASC").Limit(101).Find(&item.Attempts).Error; err != nil {
-			return nil, err
-		}
-		if len(item.Attempts) == 0 || len(item.Attempts) > remaining {
-			continue
-		}
-		remaining -= len(item.Attempts)
-		batch = append(batch, item)
 	}
-	return batch, nil
+	var ops []SeatWalletOperation
+	if err = db.Where("id IN ?", ids).Find(&ops).Error; err != nil {
+		return nil, err
+	}
+	wallets := make(map[string]SeatWalletOperation, len(ops))
+	for _, op := range ops {
+		if !usageInFlight(&op) {
+			wallets[op.ID] = op
+		}
+	}
+	var sizes []struct {
+		OperationID string
+		N           int
+		MinChecks   int
+	}
+	if err = db.Model(&SeatUsageAttempt{}).Where("operation_id IN ?", ids).
+		Select("operation_id, COUNT(*) as n, MIN(check_count) as min_checks").Group("operation_id").Scan(&sizes).Error; err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int)
+	for _, r := range sizes {
+		if userID == 0 && retry != (r.MinChecks > 0) {
+			continue
+		}
+		counts[r.OperationID] = r.N
+	}
+	budget := limit
+	selected := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := wallets[id]; !ok || counts[id] == 0 || counts[id] > budget {
+			continue
+		}
+		budget -= counts[id]
+		selected = append(selected, id)
+	}
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	var attempts []SeatUsageAttempt
+	if err = db.Where("operation_id IN ?", selected).Order("operation_id ASC,dispatch_version ASC").Limit(limit + 1).Find(&attempts).Error; err != nil {
+		return nil, err
+	}
+	if len(attempts) > limit {
+		return nil, ErrWalletBusy
+	}
+	groups := make(map[string][]SeatUsageAttempt, len(selected))
+	for _, a := range attempts {
+		groups[a.OperationID] = append(groups[a.OperationID], a)
+	}
+	result := make([]SeatUsageBatch, 0, len(selected))
+	for _, id := range selected {
+		if len(groups[id]) != counts[id] {
+			continue
+		}
+		result = append(result, SeatUsageBatch{Wallet: wallets[id], Attempts: groups[id]})
+	}
+	return result, nil
 }
 
 func usageInFlight(op *SeatWalletOperation) bool {

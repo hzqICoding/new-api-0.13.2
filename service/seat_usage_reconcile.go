@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -28,6 +29,8 @@ type usageKey struct {
 	RequestID string `json:"newapi_request_id"`
 }
 type c2Usage struct {
+	NoImageUsage       bool   `json:"no_image_usage"`
+	NeedsClientSearch  bool   `json:"needs_client_search"`
 	WebSearchCalls     *int64 `json:"web_search_calls"`
 	WebSearchDoneCalls *int64 `json:"web_search_done_calls"`
 	Input              *int64 `json:"input_tokens"`
@@ -227,6 +230,10 @@ func priceUsage(a model.SeatUsageAttempt, u *c2Usage) (model.Log, bool) {
 	if common.UnmarshalJsonStr(a.Price, &snap) != nil || snap.Version != 1 || snap.ExtraMeters || snap.Price.FreeModel || snap.Price.UsePrice || len(snap.Price.OtherRatios) > 0 {
 		return log, false
 	}
+	// A missing proof on pre-upgrade evidence must never look like zero.
+	if snap.ImageDeclared && !u.NoImageUsage || u.NeedsClientSearch && !snap.ClientToolSearch || snap.ExtraMeterReason != "" {
+		return log, false
+	}
 	requested := snap.ServiceTier
 	if requested == "" {
 		requested = "default"
@@ -340,7 +347,22 @@ func ReconcileSeatUsage(ctx context.Context, userID int) error {
 	if !ok {
 		return nil
 	}
-	batch, err := model.DueSeatUsage(ctx, userID)
+	// Keep the foreground reset path scoped to its one user. A failed
+	// first-pass query must not consume the historical retry allowance.
+	first := reconcileUsagePass(ctx, cfg, userID, false)
+	if userID > 0 || ctx.Err() != nil {
+		return first
+	}
+	return errors.Join(first, reconcileUsagePass(ctx, cfg, 0, true))
+}
+func reconcileUsagePass(ctx context.Context, cfg usageSettings, userID int, retry bool) error {
+	var batch []model.SeatUsageBatch
+	var err error
+	if retry {
+		batch, err = model.RetrySeatUsage(ctx)
+	} else {
+		batch, err = model.DueSeatUsage(ctx, userID)
+	}
 	if err != nil || len(batch) == 0 {
 		return err
 	}

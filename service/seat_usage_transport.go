@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -177,13 +178,17 @@ func usageProtocol(path string) string {
 }
 
 type frozenUsagePrice struct {
-	Version     int
-	Price       types.PriceData
-	Tier        *billingexpr.BillingSnapshot
-	ServiceTier string
-	ExtraMeters bool
-	WebSearch   *webSearchSnapshot
-	Automatic   bool // frozen dispatch policy; shadow observations never authorize later posting
+	Version          int
+	Price            types.PriceData
+	Tier             *billingexpr.BillingSnapshot
+	ServiceTier      string
+	ExtraMeters      bool
+	ExtraMeterReason string `json:",omitempty"`
+	ImageDeclared    bool   `json:",omitempty"`
+	ClientToolSearch bool   `json:",omitempty"`
+	HasNamespace     bool   `json:",omitempty"`
+	WebSearch        *webSearchSnapshot
+	Automatic        bool // frozen dispatch policy; shadow observations never authorize later posting
 }
 
 // C2 stores the observed tier in lower case. Keep fast and priority
@@ -212,45 +217,148 @@ type webSearchSnapshot struct {
 	StreamPreview bool
 }
 
-func freezeTools(tools gjson.Result, info *relaycommon.RelayInfo, snap *frozenUsagePrice) bool {
-	if !tools.Exists() {
-		return true
+// Only fixed classifications enter the price snapshot. Names, nested
+// schemas, descriptions and arguments never leave the request.
+func (s *frozenUsagePrice) rejectMeter(reason string) {
+	if s.ExtraMeterReason == "" {
+		s.ExtraMeterReason = reason
 	}
-	if !tools.IsArray() {
-		return false
+	s.ExtraMeters = true
+}
+
+const (
+	maxToolDepth        = 8
+	maxToolDeclarations = 1024
+)
+
+type toolScan struct {
+	snap            *frozenUsagePrice
+	count           int
+	search, preview bool
+}
+
+func (t *toolScan) visit(items gjson.Result, depth int) string {
+	if depth > maxToolDepth {
+		return "tool_depth"
 	}
-	ok, web, preview := true, false, false
-	tools.ForEach(func(_, item gjson.Result) bool {
-		if !item.IsObject() {
-			ok = false
+	if !items.IsArray() {
+		if depth > 0 {
+			return "tool_namespace"
+		}
+		return "tool_other"
+	}
+	reason := ""
+	items.ForEach(func(_, item gjson.Result) bool {
+		t.count++
+		if t.count > maxToolDeclarations {
+			reason = "tool_limit"
 			return false
 		}
-		switch item.Get("type").String() {
-		case "web_search":
-			web = true
-		case dto.BuildInToolWebSearchPreview:
-			preview = true
-		case "shell":
-			// A hosted environment can incur separate fees.
-			if env := item.Get("environment"); env.Exists() && env.Get("type").String() != "local" {
-				ok = false
-			}
-		case "function", "custom", "local_shell", "apply_patch":
-		// Executed locally by the client. Never retain names, grammars or arguments.
-		default:
-			ok = false
-		}
-		return ok
+		reason = t.check(item, depth)
+		return reason == ""
 	})
-	if web || preview {
-		// Responses has one billable search meter in text_quota.go. The
-		// web_search price used by Claude is not the OpenAI Responses meter.
+	return reason
+}
+
+func (t *toolScan) check(item gjson.Result, depth int) string {
+	if !item.IsObject() {
+		return "tool_other"
+	}
+	// Reject ambiguous discriminator fields instead of trusting the first
+	// occurrence while an upstream decoder could use the last.
+	var fields uint8
+	valid := true
+	item.ForEach(func(k, _ gjson.Result) bool {
+		var bit uint8
+		switch k.String() {
+		case "type":
+			bit = 1
+		case "execution":
+			bit = 2
+		case "name":
+			bit = 4
+		case "tools":
+			bit = 8
+		case "environment":
+			bit = 16
+		}
+		if fields&bit != 0 {
+			valid = false
+			return false
+		}
+		fields |= bit
+		return true
+	})
+	if !valid {
+		return "tool_ambiguous"
+	}
+	switch item.Get("type").String() {
+	case "namespace":
+		t.snap.HasNamespace = true
+		name := item.Get("name")
+		if name.Type != gjson.String || strings.TrimSpace(name.String()) == "" {
+			return "tool_namespace"
+		}
+		children := item.Get("tools")
+		imageNS := strings.TrimSpace(name.String()) == "image_gen"
+		if imageNS {
+			t.snap.ImageDeclared = true
+			// C2 also strips the bare Desktop image_gen namespace.
+			if !children.Exists() {
+				return ""
+			}
+		}
+		if !children.IsArray() || children.Get("#").Int() == 0 && !imageNS {
+			return "tool_namespace"
+		}
+		return t.visit(children, depth+1)
+	case "tool_search":
+		if item.Get("execution").String() != "client" {
+			return "tool_search_execution"
+		}
+		t.snap.ClientToolSearch = true
+	case "image_generation":
+		t.snap.ImageDeclared = true
+	case "web_search":
+		t.search = true
+	case dto.BuildInToolWebSearchPreview:
+		t.preview = true
+	case "shell":
+		if env := item.Get("environment"); env.Exists() && env.Get("type").String() != "local" {
+			return "tool_hosted_env"
+		}
+	case "function", "custom", "local_shell", "apply_patch":
+	default:
+		return "tool_other"
+	}
+	return ""
+}
+
+func freezeTools(tools gjson.Result, info *relaycommon.RelayInfo, snap *frozenUsagePrice) {
+	scan := toolScan{snap: snap}
+	if tools.Exists() {
+		if reason := scan.visit(tools, 0); reason != "" {
+			snap.rejectMeter(reason)
+			return
+		}
+	}
+	// Desktop Lite can carry a second declarations list in input. Do not
+	// materialize the entire conversation or inspect arbitrary tool results.
+	if req := info.BillingRequestInput; req != nil && bytes.Contains(req.Body, []byte("additional_tools")) {
+		extra := gjson.GetBytes(req.Body, `input.#(type=="additional_tools")#`)
+		extra.ForEach(func(_, entry gjson.Result) bool {
+			if reason := scan.visit(entry.Get("tools"), 0); reason != "" {
+				snap.rejectMeter(reason)
+				return false
+			}
+			return true
+		})
+	}
+	if scan.search || scan.preview {
 		price := operation_setting.GetToolPriceForModel(dto.BuildInToolWebSearchPreview, info.OriginModelName)
-		// The stream handler increments only the preview counter for item.done.
-		counted := info.IsStream && preview && info.ResponsesUsageInfo != nil && info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolWebSearchPreview] != nil
+		counted := info.IsStream && scan.preview && info.ResponsesUsageInfo != nil && info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolWebSearchPreview] != nil
 		snap.WebSearch = &webSearchSnapshot{Price: &price, PerUnit: common.QuotaPerUnit, StreamPreview: counted}
 	}
-	return ok
 }
 
 func freezeUsagePrice(info *relaycommon.RelayInfo, automatic bool) (string, error) {
@@ -261,17 +369,21 @@ func freezeUsagePrice(info *relaycommon.RelayInfo, automatic bool) (string, erro
 			// Only known literal enum values may be persisted. Preserve the original
 			// spelling because historical billing expressions may test this field.
 			if tier.Type != gjson.String || len(tier.String()) > 32 || usageTierClass(tier.String()) == "" {
-				snap.ExtraMeters = true
+				snap.rejectMeter("tier_unknown")
 			} else {
 				snap.ServiceTier = tier.String()
 			}
 		}
-		if !freezeTools(fields[1], info, &snap) || fields[2].Exists() || fields[3].Exists() {
-			snap.ExtraMeters = true
+		freezeTools(fields[1], info, &snap)
+		if fields[2].Exists() {
+			snap.rejectMeter("modalities")
+		}
+		if fields[3].Exists() {
+			snap.rejectMeter("audio")
 		}
 	}
 	if strings.Contains(info.OriginModelName, "search-preview") {
-		snap.ExtraMeters = true
+		snap.rejectMeter("search_preview_model")
 	}
 	raw, err := common.Marshal(snap)
 	if err != nil || len(raw) > 60000 {
