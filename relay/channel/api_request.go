@@ -48,9 +48,12 @@ const (
 )
 
 var passthroughSkipHeaderNamesLower = map[string]struct{}{
-	"x-newapi-request-id":  {},
-	"x-request-id":         {},
-	"x-carpool-chat-scope": {},
+	"x-new-api-request-id":      {},
+	"x-new-api-attempt-id":      {},
+	"x-c2-usage-evidence-token": {},
+	"x-newapi-request-id":       {},
+	"x-request-id":              {},
+	"x-carpool-chat-scope":      {},
 	// RFC 7230 hop-by-hop headers.
 	"connection":          {},
 	"keep-alive":          {},
@@ -385,7 +388,21 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		targetHeader.Set(key, value)
 	}
 	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
-	targetConn, _, err := websocket.DefaultDialer.Dial(fullRequestURL, targetHeader)
+	upstream, err := http.NewRequestWithContext(c.Request.Context(), http.MethodGet, fullRequestURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	upstream.Header = targetHeader
+	attempt, err := service.PrepareSeatUsage(upstream, info)
+	if err != nil {
+		return nil, err
+	}
+	dialer := *websocket.DefaultDialer
+	if attempt != "" {
+		dialer.Proxy = nil
+	}
+	targetConn, response, err := dialer.Dial(fullRequestURL, targetHeader)
+	service.CaptureSeatUsage(attempt, response)
 	if err != nil {
 		return nil, fmt.Errorf("dial failed to %s: %w", fullRequestURL, err)
 	}
@@ -533,11 +550,29 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 
 	setCodexChatScope(c, req, info)
-	traceCodexRequest(c, req, info)
+	attempt, err := service.PrepareSeatUsage(req, info)
+	if err != nil {
+		return nil, err
+	}
+	if attempt == "" {
+		traceCodexRequest(c, req, info)
+	} else {
+		safe := *client
+		if base, ok := client.Transport.(*http.Transport); ok && base.Proxy != nil {
+			clone := base.Clone()
+			clone.Proxy = nil
+			clone.DisableKeepAlives = true
+			safe.Transport = clone
+		}
+		safe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &safe
+		req.GetBody = nil
+	}
 	if err := common2.TrackRelayTransport(c, req); err != nil {
 		return nil, err
 	}
 	resp, err := client.Do(req)
+	service.CaptureSeatUsage(attempt, resp)
 	if err != nil {
 		logger.LogError(c, "do request failed: "+err.Error())
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))

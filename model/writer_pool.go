@@ -68,7 +68,7 @@ func openWriterDBWithHalt(dsn string, cfg writerlease.Config, halt func()) (*gor
 	if !db.Migrator().HasTable(&SeatWalletOperation{}) || !db.Migrator().HasTable(&SeatWalletEvent{}) || !db.Migrator().HasColumn(&SeatWalletOperation{}, "token_identity") {
 		return nil, ErrWriterUnavailable
 	}
-	currentWriter.Store(&writerFence{valid: lease.Valid, check: func(ctx context.Context, tx gorm.ConnPool) error { return lease.Assert(ctx, tx) }})
+	currentWriter.Store(&writerFence{epoch: cfg.Epoch, valid: lease.Valid, check: func(ctx context.Context, tx gorm.ConnPool) error { return lease.Assert(ctx, tx) }})
 	stopWriter = func() { stop(); lease.Close(); _ = ctl.Close() }
 	success = true
 	return db, nil

@@ -13,6 +13,7 @@ import (
 var ErrWriterUnavailable = errors.New("writer lease unavailable")
 
 type writerFence struct {
+	epoch int64
 	valid func() bool
 	check func(context.Context, gorm.ConnPool) error
 }

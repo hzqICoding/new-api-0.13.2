@@ -1,0 +1,85 @@
+package controller
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"context"
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/gin-gonic/gin"
+	"time"
+)
+
+var resetDigest = regexp.MustCompile("^[0-9a-f]{64}$")
+
+func parseResetV2(c *gin.Context, action string, in *model.SeatResetRequest) bool {
+	raw, e := io.ReadAll(io.LimitReader(c.Request.Body, 4097))
+	var fields map[string]json.RawMessage
+	if e != nil || len(raw) > 4096 || common.Unmarshal(raw, &fields) != nil || fields == nil {
+		return false
+	}
+	allowed := map[string]any{"operation_id": &in.OperationID, "expected_group": &in.ExpectedGroup, "business_key": &in.BusinessKey, "binding": &in.Binding, "expires_at": &in.ExpiresAt}
+	switch action {
+	case "prepare":
+		if _, ok := fields["cycle_start"]; ok {
+			allowed["cycle_start"] = &in.CycleStart
+		}
+	case "apply":
+		allowed["lease_id"] = &in.LeaseID
+		allowed["execution_token"] = &in.ExecutionToken
+		allowed["delta_quota"] = &in.DeltaQuota
+		allowed["ceiling_quota"] = &in.CeilingQuota
+		allowed["expected_quota"] = &in.ExpectedQuota
+		allowed["log_id"] = &in.LogID
+	case "release":
+		allowed["lease_id"] = &in.LeaseID
+	case "cancel", "receipt":
+	default:
+		return false
+	}
+	// All permitted keys and values are scalars without escaped delimiters.
+	if len(fields) != len(allowed) || bytes.Count(raw, []byte(":")) != len(allowed) {
+		return false
+	}
+	for key, dest := range allowed {
+		val, ok := fields[key]
+		if !ok || strings.TrimSpace(string(val)) == "null" || common.Unmarshal(val, dest) != nil {
+			return false
+		}
+	}
+	return adminOperationPattern.MatchString(in.OperationID) && resetDigest.MatchString(in.BusinessKey) &&
+		resetDigest.MatchString(in.Binding) && in.ExpiresAt > 0 && len(in.ExpectedGroup) <= 64 && model.IsCarpoolSeatGroup(in.ExpectedGroup) && in.CycleStart >= 0 &&
+		(action != "release" && action != "apply" || adminOperationPattern.MatchString(in.LeaseID)) &&
+		(action != "apply" || resetDigest.MatchString(in.ExecutionToken) && in.CeilingQuota >= 0 && in.LogID >= 0)
+}
+
+func AdminSeatResetV2(c *gin.Context) {
+	if !c.GetBool("use_access_token") || len(c.Request.Header.Values("Authorization")) != 1 {
+		adminResourceError(c, 403, "service_auth_required")
+		return
+	}
+	id, e := strconv.Atoi(c.Param("id"))
+	action := c.Param("action")
+	in := model.SeatResetRequest{ActorID: c.GetInt("id"), ActorRole: c.GetInt("role"), TargetID: id}
+	if e != nil || id <= 0 || !parseResetV2(c, action, &in) {
+		adminResourceError(c, 400, "invalid_request")
+		return
+	}
+	if action == "prepare" && model.ResetV2Selected(id) && model.ResetV2Actor(in.ActorID) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 4*time.Second)
+		_ = service.ReconcileSeatUsage(ctx, id)
+		cancel()
+	}
+	result, err := model.SeatResetV2(c.Request.Context(), action, in)
+	if err != nil {
+		adminResourceError(c, 503, "reset_unavailable")
+		return
+	}
+	adminResourceResult(c, result)
+}

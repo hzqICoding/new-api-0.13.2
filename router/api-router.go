@@ -142,6 +142,7 @@ func SetApiRouter(router *gin.Engine) {
 				adminRoute.DELETE("/:id/tokens/:token_id", controller.AdminDeleteUserToken)
 				adminRoute.POST("/:id/seat-transfer", middleware.DisableCache(), controller.AdminSeatTransfer)
 				adminRoute.POST("/:id/quota/clamp", middleware.DisableCache(), controller.AdminClampUserQuota)
+				adminRoute.POST("/:id/quota/reset-v2/:action", middleware.DisableCache(), controller.AdminSeatResetV2)
 				adminRoute.POST("/:id/quota/reset", middleware.DisableCache(), controller.AdminResetUserQuota)
 				adminRoute.DELETE("/:id/quota/reset/:operation", middleware.DisableCache(), controller.AdminCancelUserQuotaReset)
 				adminRoute.GET("/:id/usage-watermark", middleware.DisableCache(), controller.AdminUserUsageWatermark)

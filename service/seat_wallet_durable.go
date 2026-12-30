@@ -20,6 +20,7 @@ import (
 )
 
 type durableWallet struct {
+	correlated       bool
 	estimated        bool
 	clientIP         string
 	id, state, group string
@@ -198,7 +199,7 @@ func WalletResponse(info *relaycommon.RelayInfo, status int) error {
 	stage := model.WalletUnknown
 	if status == http.StatusSwitchingProtocols || status >= 200 && status < 300 {
 		stage = model.WalletAccepted
-	} else if status >= 400 && status < 500 && status != 408 && status != 409 {
+	} else if !s.wallet.correlated && status >= 400 && status < 500 && status != 408 && status != 409 {
 		stage = model.WalletReserved
 	}
 	if s.wallet.state == stage {

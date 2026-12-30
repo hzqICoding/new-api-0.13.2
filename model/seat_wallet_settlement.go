@@ -33,69 +33,75 @@ func finalizeWallet(ctx context.Context, id, state string, actual int, log *Log,
 		return ErrWalletConflict
 	}
 	return mutateWallet(ctx, id, func(tx *gorm.DB, op *SeatWalletOperation, user *User) error {
-		if op.State == WalletSettled || op.State == WalletRefunded {
-			if op.State == state && op.ActualQuota == actual && (log == nil || log.Quota == actual && log.ChannelId == op.ChannelID) {
-				return nil
-			}
+		return postWalletFinal(tx, op, user, state, actual, log, manual, false, attachment...)
+	})
+}
+
+func postWalletFinal(tx *gorm.DB, op *SeatWalletOperation, user *User, state string, actual int, log *Log, manual, automatic bool, attachment ...any) error {
+	if op.State == WalletSettled || op.State == WalletRefunded {
+		if op.State == state && op.ActualQuota == actual && (log == nil || log.Quota == actual && log.ChannelId == op.ChannelID) {
+			return nil
+		}
+		return ErrWalletConflict
+	}
+	if !manual && !automatic && (op.State == WalletUnknown || state == WalletRefunded && op.State != WalletReserved) {
+		return ErrWalletConflict
+	}
+	delta := actual - op.ReservedQuota
+	if err := postSeatWallet(tx, op, user, delta, false); err != nil {
+		return err
+	}
+	if state == WalletSettled {
+		if log == nil {
+			log = &Log{ChannelId: op.ChannelID, ModelName: op.ModelName, Quota: actual, Content: "Reconciled wallet usage"}
+		}
+		if log.Quota != actual || log.ChannelId <= 0 || op.ChannelID != 0 && op.ChannelID != log.ChannelId {
 			return ErrWalletConflict
 		}
-		if !manual && (op.State == WalletUnknown || state == WalletRefunded && op.State != WalletReserved) {
-			return ErrWalletConflict
-		}
-		delta := actual - op.ReservedQuota
-		if err := postSeatWallet(tx, op, user, delta, false); err != nil {
+		entry := *log
+		entry.Id = 0
+		entry.Type = LogTypeConsume
+		entry.UserId, entry.TokenId, entry.Group = user.Id, op.TokenID, op.SeatGroup
+		entry.Username, entry.RequestId = user.Username, op.RequestID
+		entry.CreatedAt = time.Now().Unix()
+		if err := writeWalletLog(tx, user, &entry); err != nil {
 			return err
 		}
-		if state == WalletSettled {
-			if log == nil {
-				log = &Log{ChannelId: op.ChannelID, ModelName: op.ModelName, Quota: actual, Content: "Reconciled wallet usage"}
-			}
-			if log.Quota != actual || log.ChannelId <= 0 || op.ChannelID != 0 && op.ChannelID != log.ChannelId {
-				return ErrWalletConflict
-			}
-			entry := *log
-			entry.Id = 0
-			entry.Type = LogTypeConsume
-			entry.UserId, entry.TokenId, entry.Group = user.Id, op.TokenID, op.SeatGroup
-			entry.Username, entry.RequestId = user.Username, op.RequestID
-			entry.CreatedAt = time.Now().Unix()
-			if err := writeWalletLog(tx, user, &entry); err != nil {
-				return err
-			}
-			op.ChannelID, op.LogID = entry.ChannelId, entry.Id
-			if len(attachment) > 0 && attachment[0] != nil {
-				switch task := attachment[0].(type) {
-				case *Task:
-					if task.UserId != op.UserID || task.PrivateData.TokenId != op.TokenID || task.Quota != actual || task.ChannelId != op.ChannelID {
-						return ErrWalletConflict
-					}
-					if err := tx.Create(task).Error; err != nil {
-						return err
-					}
-					op.TaskRef = fmt.Sprintf("task:%d", task.ID)
-				case *Midjourney:
-					if task.UserId != op.UserID || task.ChannelId != op.ChannelID || task.Quota != actual {
-						return ErrWalletConflict
-					}
-					if err := tx.Create(task).Error; err != nil {
-						return err
-					}
-					op.TaskRef = fmt.Sprintf("mj:%d", task.Id)
-					if task.Status == "SUCCESS" {
-						op.Adjustment, op.AdjustedQuota = "task", actual
-					}
-				default:
+		op.ChannelID, op.LogID = entry.ChannelId, entry.Id
+		if len(attachment) > 0 && attachment[0] != nil {
+			switch task := attachment[0].(type) {
+			case *Task:
+				if task.UserId != op.UserID || task.PrivateData.TokenId != op.TokenID || task.Quota != actual || task.ChannelId != op.ChannelID {
 					return ErrWalletConflict
 				}
+				if err := tx.Create(task).Error; err != nil {
+					return err
+				}
+				op.TaskRef = fmt.Sprintf("task:%d", task.ID)
+			case *Midjourney:
+				if task.UserId != op.UserID || task.ChannelId != op.ChannelID || task.Quota != actual {
+					return ErrWalletConflict
+				}
+				if err := tx.Create(task).Error; err != nil {
+					return err
+				}
+				op.TaskRef = fmt.Sprintf("mj:%d", task.Id)
+				if task.Status == "SUCCESS" {
+					op.Adjustment, op.AdjustedQuota = "task", actual
+				}
+			default:
+				return ErrWalletConflict
 			}
 		}
-		op.State, op.ActualQuota = state, actual
-		action := state
-		if manual {
-			action = "manual_" + state
-		}
-		return persistWallet(tx, op, action, delta, op.LogID)
-	})
+	}
+	op.State, op.ActualQuota = state, actual
+	action := state
+	if automatic {
+		action = "evidence_v1_" + state
+	} else if manual {
+		action = "manual_" + state
+	}
+	return persistWallet(tx, op, action, delta, op.LogID)
 }
 
 func writeWalletLog(tx *gorm.DB, user *User, entry *Log) error {

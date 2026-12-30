@@ -79,7 +79,7 @@ func ApplyAdminQuotaReset(in AdminQuotaResetInput) (result AdminQuotaResetResult
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, in.TargetID).Error; err != nil {
 			return err
 		}
-		if user.Role >= in.ActorRole {
+		if user.Role >= in.ActorRole || op.ExpiresAt == -1 {
 			return ErrAdminResourceConflict
 		}
 		result = AdminQuotaResetResult{Quota: int64(user.Quota), Applied: op.Applied, Cancelled: op.Cancelled}
@@ -92,7 +92,7 @@ func ApplyAdminQuotaReset(in AdminQuotaResetInput) (result AdminQuotaResetResult
 			}
 			return nil
 		}
-		if user.Status != common.UserStatusEnabled || user.Group != in.ExpectedGroup || in.ExpiresAt <= time.Now().Unix() {
+		if ResetV2Selected(user.Id) || user.Status != common.UserStatusEnabled || user.Group != in.ExpectedGroup || in.ExpiresAt <= time.Now().Unix() {
 			return ErrAdminResourceConflict
 		}
 		if err := guardWalletMutation(tx, &user); err != nil {
@@ -128,9 +128,15 @@ func CancelAdminQuotaReset(id string, actor, role, target int) (result AdminQuot
 		return result, ErrAdminResourceConflict
 	}
 	err = DB.Transaction(func(tx *gorm.DB) error {
+		if err := AssertWriterLease(tx); err != nil {
+			return err
+		}
 		op, err := lockQuotaResetOperation(tx, id, actor, target)
 		if err != nil {
 			return err
+		}
+		if op.ExpiresAt == -1 {
+			return ErrAdminResourceConflict
 		}
 		// This only cancels the caller's own operation, never changes the user.
 		// The target may have been deleted or promoted since submission. Requiring

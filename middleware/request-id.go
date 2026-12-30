@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"runtime/debug"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/gin-gonic/gin"
@@ -20,6 +21,13 @@ var _bp = func() string {
 
 func RequestId() func(c *gin.Context) {
 	return func(c *gin.Context) {
+		// Strip before adaptors, including SDKs that copy headers directly.
+		for name := range c.Request.Header {
+			switch strings.ToLower(name) {
+			case "x-new-api-request-id", "x-newapi-request-id", "x-new-api-attempt-id", "x-c2-usage-evidence-token", "x-codex2api-request-id":
+				delete(c.Request.Header, name)
+			}
+		}
 		id := common.GetTimeString() + _bp + common.GetRandomString(8)
 		c.Set(common.RequestIdKey, id)
 		ctx := context.WithValue(c.Request.Context(), common.RequestIdKey, id)

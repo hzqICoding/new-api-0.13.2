@@ -430,7 +430,9 @@ func (l *carpoolLimiter) middleware() gin.HandlerFunc {
 			l.jointRelayAdmission(c, admission.Default, pending.(*relayIdentity), true)
 			return
 		}
-		a := l.await(l.acquire(c.Request.Context(), c.GetInt("id"), c.Request.URL.Path))
+		budget, _ := c.Get("seat_wait_deadline")
+		deadline, _ := budget.(time.Time)
+		a := l.await(l.acquireWithBudget(c.Request.Context(), c.GetInt("id"), c.Request.URL.Path, deadline, carpoolWaitForLease))
 		if abortCarpoolAdmission(c, a) {
 			return
 		}

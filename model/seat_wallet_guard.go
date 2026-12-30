@@ -23,6 +23,13 @@ func HasSeatWalletLedger(db *gorm.DB) bool {
 // A pending debit is temporary headroom, not an entitlement. Read with a
 // lock so a preceding read in a repeatable-read transaction cannot hide it.
 func guardWalletMutation(tx *gorm.DB, user *User) error {
+	if resetBlocksMutation(user.Id, false) {
+		return ErrAdminResourceConflict
+	}
+	return guardWalletPending(tx, user)
+}
+
+func guardWalletPending(tx *gorm.DB, user *User) error {
 	if !IsCarpoolSeatGroup(user.Group) || !HasSeatWalletLedger(tx) {
 		return nil
 	}

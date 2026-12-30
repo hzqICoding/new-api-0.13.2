@@ -37,8 +37,10 @@ func BeginSeatRelay(userID int) func() {
 
 // BeginSeatRelayWithStatus distinguishes a low-wallet retry from a transfer.
 func BeginSeatRelayWithStatus(userID int) (release func(), lowBalanceBusy bool) {
-	seatRelayAdmissions.Lock()
-	defer seatRelayAdmissions.Unlock()
+	release, lowBalanceBusy, _ = BeginSeatRelayChecked(userID)
+	return
+}
+func beginSeatRelayLocked(userID int) (func(), bool) {
 	state := seatRelayAdmissions.users[userID]
 	if state == nil {
 		state = &seatRelayState{}
@@ -53,6 +55,9 @@ func BeginSeatRelayWithStatus(userID int) (release func(), lowBalanceBusy bool) 
 		defer seatRelayAdmissions.Unlock()
 		state.active--
 		if state.active == 0 {
+			if g := resetGates[userID]; g != nil {
+				close(g.drained)
+			}
 			delete(seatRelayAdmissions.users, userID)
 		}
 	}, false
@@ -74,6 +79,9 @@ func TryExclusiveSeatRelay(userID int) bool {
 func beginSeatTransfer(userID int) (func(), error) {
 	seatRelayAdmissions.Lock()
 	defer seatRelayAdmissions.Unlock()
+	if resetGates[userID] != nil {
+		return nil, ErrAdminResourceConflict
+	}
 	state := seatRelayAdmissions.users[userID]
 	if state == nil {
 		state = &seatRelayState{}

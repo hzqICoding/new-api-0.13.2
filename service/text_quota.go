@@ -477,7 +477,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		IsStream:         relayInfo.IsStream,
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
-	}, originUsage != nil && summary.TotalTokens > 0)
+	}, originUsage != nil && summary.TotalTokens > 0 && (!tieredBillingApplied || tieredResult != nil))
 	gopool.Go(func() {
 		perfmetrics.RecordRelaySample(relayInfo, true, int64(summary.CompletionTokens))
 	})

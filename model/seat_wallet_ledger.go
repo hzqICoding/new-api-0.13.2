@@ -176,6 +176,9 @@ func BeginSeatWallet(ctx context.Context, in SeatWalletOperation) error {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
+		if resetBlocksMutation(in.UserID, true) {
+			return ErrWalletBusy
+		}
 		if user.Group != in.SeatGroup || user.Status != common.UserStatusEnabled {
 			return ErrWalletConflict
 		}

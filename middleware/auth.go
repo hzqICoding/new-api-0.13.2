@@ -334,15 +334,23 @@ func TokenAuth() func(c *gin.Context) {
 		key, parts := relayTokenParts(c)
 		revision := model.SeatRouteRevision()
 		token, err := model.ValidateUserToken(key)
-		if token != nil && model.IsCarpoolSeatGroup(token.Group) {
-			release, busy := model.BeginSeatRelayWithStatus(token.UserId)
+		if token != nil && (model.IsCarpoolSeatGroup(token.Group) || model.ResetV2Selected(token.UserId)) {
+			uid, tid := token.UserId, token.Id
+			release, busy := beginLegacySeat(c, uid)
+			if c.IsAborted() {
+				return
+			}
 			if release == nil {
 				abortSeatAdmission(c, busy)
 				return
 			}
 			defer release()
-			if revision != model.SeatRouteRevision() {
+			if revision != model.SeatRouteRevision() || model.ResetV2Selected(uid) {
 				token, err = model.ValidateUserToken(key)
+				if token != nil && (token.UserId != uid || token.Id != tid) {
+					abortSeatTransferRequest(c)
+					return
+				}
 			}
 			if token != nil && token.Status == model.TokenStatusSeatTransfer {
 				abortSeatTransferRequest(c)
@@ -440,7 +448,10 @@ func SeatTransferUserAdmission() gin.HandlerFunc {
 			return
 		}
 		userID := c.GetInt("id")
-		release, busy := model.BeginSeatRelayWithStatus(userID)
+		release, busy := beginLegacySeat(c, userID)
+		if c.IsAborted() {
+			return
+		}
 		if release == nil {
 			abortSeatAdmission(c, busy)
 			return

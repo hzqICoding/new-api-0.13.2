@@ -264,7 +264,14 @@ func (l *carpoolLimiter) jointRelayAdmission(c *gin.Context, scheduler *admissio
 	declared := bodyAdmissionLength(c)
 	started := l.now()
 	deadline := l.jointDeadline(scheduler, started, userID, declared, seatLimit)
+	resetDeadline := deadline
+	if resetDeadline.IsZero() {
+		resetDeadline = started.Add(20 * time.Second)
+	}
 	for {
+		if identity.seat() && !waitSeatReset(c, userID, resetDeadline) {
+			return
+		}
 		if ctx.Err() != nil {
 			c.Abort()
 			return
@@ -281,7 +288,11 @@ func (l *carpoolLimiter) jointRelayAdmission(c *gin.Context, scheduler *admissio
 			}
 			return
 		}
-		if !l.tryJointRelay(c, identity, seatLimit, ticket) {
+		retry, gate := l.tryJointRelay(c, identity, seatLimit, ticket)
+		if gate {
+			continue
+		}
+		if !retry {
 			return
 		}
 		if updated := l.jointDeadline(scheduler, started, userID, declared, seatLimit); !updated.IsZero() && (deadline.IsZero() || updated.Before(deadline)) {
@@ -296,8 +307,21 @@ func (l *carpoolLimiter) jointRelayAdmission(c *gin.Context, scheduler *admissio
 	}
 }
 
-// tryJointRelay returns true only when the caller should wait for a seat.
-func (l *carpoolLimiter) tryJointRelay(c *gin.Context, identity *relayIdentity, seatLimit bool, ticket *admission.Ticket) bool {
+func waitSeatReset(c *gin.Context, id int, deadline time.Time) bool {
+	if err := model.WaitSeatReset(c.Request.Context(), id, deadline); err != nil {
+		if c.Request.Context().Err() != nil {
+			c.Abort()
+		} else {
+			c.Header("Retry-After", "1")
+			abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "座位暂时繁忙，请稍后重试", types.ErrorCode("seat_busy"))
+		}
+		return false
+	}
+	return true
+}
+
+// Retry admission only after returning the ticket and any seat lease.
+func (l *carpoolLimiter) tryJointRelay(c *gin.Context, identity *relayIdentity, seatLimit bool, ticket *admission.Ticket) (seatWait, gateWait bool) {
 	committed := false
 	defer func() {
 		if !committed && ticket != nil {
@@ -305,20 +329,23 @@ func (l *carpoolLimiter) tryJointRelay(c *gin.Context, identity *relayIdentity, 
 		}
 	}()
 	if identity.seat() {
-		release, busy := model.BeginSeatRelayWithStatus(identity.user.Id)
+		release, busy, gate := model.BeginSeatRelayChecked(identity.user.Id)
+		if gate {
+			return false, true
+		}
 		if release == nil {
 			abortSeatAdmission(c, busy)
-			return false
+			return false, false
 		}
 		defer release()
 	}
 	if seatLimit {
 		a := l.acquireWithBudget(c.Request.Context(), identity.user.Id, c.Request.URL.Path, time.Time{}, carpoolTryLease)
 		if a.blocked {
-			return true
+			return true, false
 		}
 		if abortCarpoolAdmission(c, a) {
-			return false
+			return false, false
 		}
 		defer l.release(a.lease)
 	}
@@ -330,20 +357,40 @@ func (l *carpoolLimiter) tryJointRelay(c *gin.Context, identity *relayIdentity, 
 			} else {
 				abortSeatTransferRequest(c)
 			}
-			return false
+			return false, false
 		}
 	}
 	if !revalidateRelayIdentity(c, identity) {
-		return false
+		return false, false
 	}
 	if c.Request.Context().Err() != nil {
 		c.Abort()
-		return false
+		return false, false
 	}
 	if ticket != nil {
 		c.Request = c.Request.WithContext(admission.WithTicket(c.Request.Context(), ticket))
 	}
 	committed = true
 	c.Next()
-	return false
+	return false, false
+}
+
+func beginLegacySeat(c *gin.Context, id int) (func(), bool) {
+	if release, busy, gate := model.BeginSeatRelayChecked(id); !gate {
+		return release, busy
+	}
+	deadline := sharedCarpoolLimiter.jointDeadline(admission.Default, time.Now(), id, 0, true)
+	if deadline.IsZero() {
+		deadline = time.Now().Add(20 * time.Second)
+	}
+	c.Set("seat_wait_deadline", deadline)
+	for {
+		release, busy, gate := model.BeginSeatRelayChecked(id)
+		if !gate {
+			return release, busy
+		}
+		if !waitSeatReset(c, id, deadline) {
+			return nil, false
+		}
+	}
 }
