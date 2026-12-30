@@ -27,6 +27,9 @@ func parseResetV2(c *gin.Context, action string, in *model.SeatResetRequest) boo
 	allowed := map[string]any{"operation_id": &in.OperationID, "expected_group": &in.ExpectedGroup, "business_key": &in.BusinessKey, "binding": &in.Binding, "expires_at": &in.ExpiresAt}
 	switch action {
 	case "prepare":
+		if _, ok := fields["window_seconds"]; ok {
+			allowed["window_seconds"] = &in.WindowSeconds
+		}
 		if _, ok := fields["cycle_start"]; ok {
 			allowed["cycle_start"] = &in.CycleStart
 		}
@@ -54,7 +57,7 @@ func parseResetV2(c *gin.Context, action string, in *model.SeatResetRequest) boo
 		}
 	}
 	return adminOperationPattern.MatchString(in.OperationID) && resetDigest.MatchString(in.BusinessKey) &&
-		resetDigest.MatchString(in.Binding) && in.ExpiresAt > 0 && len(in.ExpectedGroup) <= 64 && model.IsCarpoolSeatGroup(in.ExpectedGroup) && in.CycleStart >= 0 &&
+		resetDigest.MatchString(in.Binding) && in.ExpiresAt > 0 && len(in.ExpectedGroup) <= 64 && model.IsCarpoolSeatGroup(in.ExpectedGroup) && in.CycleStart >= 0 && in.WindowSeconds >= 0 && (in.WindowSeconds == 0 || in.CycleStart > 0) &&
 		(action != "release" && action != "apply" || adminOperationPattern.MatchString(in.LeaseID)) &&
 		(action != "apply" || resetDigest.MatchString(in.ExecutionToken) && in.CeilingQuota >= 0 && in.LogID >= 0)
 }

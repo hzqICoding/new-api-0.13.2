@@ -20,9 +20,9 @@ import (
 // only after the previous consumption boundary is stable. A boot ID prevents
 // replay of a process-local gate after a restart in the same writer epoch.
 type SeatResetIntent struct {
-	CycleStart, BoundaryLogID int64
-	ID                        string `gorm:"size:32;primaryKey"`
-	BusinessKey               string `gorm:"size:64;index:idx_reset_business_audit;not null"`
+	CycleStart, BoundaryLogID, WindowSeconds int64
+	ID                                       string `gorm:"size:32;primaryKey"`
+	BusinessKey                              string `gorm:"size:64;index:idx_reset_business_audit;not null"`
 	// A cancellation preserves the immutable receipt but atomically frees
 	// the unique slot. SQL NULLs are distinct in all three supported engines.
 	ActiveBusinessKey                                   *string `gorm:"size:64;uniqueIndex"`
@@ -41,7 +41,7 @@ type SeatResetIntent struct {
 }
 
 type SeatResetRequest struct {
-	CycleStart                                       int64
+	CycleStart, WindowSeconds                        int64
 	ActorID, ActorRole, TargetID                     int
 	OperationID, ExpectedGroup, BusinessKey, Binding string
 	ExpiresAt                                        int64
@@ -349,15 +349,16 @@ func (in SeatResetRequest) commit(ctx context.Context, action string, gate *rese
 			if e != nil {
 				return e
 			}
-			if action == "prepare" && r.Version > 0 && r.CycleStart != in.CycleStart {
+			if action == "prepare" && r.Version > 0 && (r.CycleStart != in.CycleStart || r.WindowSeconds != in.WindowSeconds) {
 				return ErrAdminResourceConflict
 			}
 			if action == "prepare" {
 				r.CycleStart = in.CycleStart
+				r.WindowSeconds = in.WindowSeconds
 			}
 			if r.CycleStart > 0 {
 				var prior SeatResetIntent
-				newer := tx.Select("id").Where("target_id = ? AND state = ? AND cycle_start >= ? AND id <> ?", in.TargetID, "applied", r.CycleStart, r.ID).Limit(1).Find(&prior)
+				newer := tx.Select("id").Where("target_id = ? AND state = ? AND cycle_start >= ? AND id <> ? AND (window_seconds = ? OR window_seconds = 0 OR ? = 0)", in.TargetID, "applied", r.CycleStart, r.ID, r.WindowSeconds, r.WindowSeconds).Limit(1).Find(&prior)
 				if newer.Error != nil {
 					return newer.Error
 				}
