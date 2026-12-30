@@ -155,16 +155,12 @@ func priceUsage(a model.SeatUsageAttempt, u *c2Usage) (model.Log, bool) {
 	if common.UnmarshalJsonStr(a.Price, &snap) != nil || snap.Version != 1 || snap.ExtraMeters || snap.Price.FreeModel || snap.Price.UsePrice || len(snap.Price.OtherRatios) > 0 {
 		return log, false
 	}
-	switch u.Tier {
-	case "default", "priority", "flex", "scale", "auto":
-	default:
-		return log, false
+	requested := snap.ServiceTier
+	if requested == "" {
+		requested = "default"
 	}
-	if snap.ServiceTier == "" || snap.ServiceTier == "auto" {
-		if u.Tier != "default" && u.Tier != "auto" {
-			return log, false
-		}
-	} else if snap.ServiceTier != u.Tier {
+	actual := strings.ToLower(strings.TrimSpace(u.Tier))
+	if actual == "auto" || usageTierClass(actual) == "" || usageTierClass(actual) != usageTierClass(requested) {
 		return log, false
 	}
 	group := snap.Price.GroupRatioInfo
@@ -175,7 +171,7 @@ func priceUsage(a model.SeatUsageAttempt, u *c2Usage) (model.Log, bool) {
 		return log, false
 	}
 	cost := 0
-	other := map[string]any{"seat_usage_version": 1, "cache_tokens": *u.Cached, "service_tier": u.Tier, "group_ratio": group.GroupRatio, "reasoning_tokens": *u.Reasoning}
+	other := map[string]any{"seat_usage_version": 1, "cache_tokens": *u.Cached, "service_tier": actual, "group_ratio": group.GroupRatio, "reasoning_tokens": *u.Reasoning}
 	group.AddCarpoolLogFields(other)
 	if s := snap.Tier; s != nil {
 		if s.BillingMode != "tiered_expr" || s.ModelName != a.ModelName || s.ExprHash != billingexpr.ExprHashString(s.ExprString) || s.ExprVersion != 1 || s.GroupRatio != group.GroupRatio || s.QuotaPerUnit <= 0 || nondeterministicPrice.MatchString(tierPrice.ReplaceAllString(s.ExprString, "")) {
@@ -276,13 +272,24 @@ func ReconcileSeatUsage(ctx context.Context, userID int) error {
 		}
 		d := decideUsage(b, response)
 		// Only the owner with the original binding and reviewed channel may act.
-		current, ok := readUsageSettings()
+		// Normal settlements and shadow comparisons cannot move funds.
+		// Bypass the TTL only for an actionable open order.
+		canPost := cfg.Mode == "automatic" && (d.Disposition == model.WalletSettled || d.Disposition == model.WalletRefunded) &&
+			(b.Wallet.State == model.WalletUnknown || b.Wallet.State == model.WalletDispatching || b.Wallet.State == model.WalletAccepted)
+		current, ok := cfg, true
+		if canPost {
+			current, ok = checkUsageSettings()
+		}
 		if !ok || current.Users[strconv.Itoa(b.Wallet.UserID)] != cfg.Users[strconv.Itoa(b.Wallet.UserID)] || current.Token != cfg.Token {
 			return model.ErrWalletUnavailable
 		}
-		automatic := cfg.Mode == "automatic" && current.Mode == "automatic"
+		automatic := canPost && current.Mode == "automatic"
 		for _, a := range b.Attempts {
-			if current.Channels[strconv.Itoa(a.ChannelID)] != a.APIKeyID || current.Users[strconv.Itoa(a.UserID)] != a.Binding {
+			if !automatic {
+				break
+			}
+			var policy struct{ Automatic bool }
+			if common.UnmarshalJsonStr(a.Price, &policy) != nil || !policy.Automatic || current.Channels[strconv.Itoa(a.ChannelID)] != a.APIKeyID || current.Users[strconv.Itoa(a.UserID)] != a.Binding {
 				automatic = false
 			}
 		}

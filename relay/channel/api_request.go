@@ -557,15 +557,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	if attempt == "" {
 		traceCodexRequest(c, req, info)
 	} else {
-		safe := *client
-		if base, ok := client.Transport.(*http.Transport); ok && base.Proxy != nil {
-			clone := base.Clone()
-			clone.Proxy = nil
-			clone.DisableKeepAlives = true
-			safe.Transport = clone
-		}
-		safe.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		client = &safe
+		client = service.UsageRelayClient()
 		req.GetBody = nil
 	}
 	if err := common2.TrackRelayTransport(c, req); err != nil {

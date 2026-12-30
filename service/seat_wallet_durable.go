@@ -20,12 +20,12 @@ import (
 )
 
 type durableWallet struct {
-	correlated       bool
-	estimated        bool
-	clientIP         string
-	id, state, group string
-	userID, tokenID  int
-	actual, progress int
+	automaticEvidence bool
+	estimated         bool
+	clientIP          string
+	id, state, group  string
+	userID, tokenID   int
+	actual, progress  int
 }
 
 func durableSession(info *relaycommon.RelayInfo) *BillingSession {
@@ -183,6 +183,7 @@ func WalletDispatch(info *relaycommon.RelayInfo, channelID int) error {
 	if err := model.DispatchSeatWallet(context.Background(), s.wallet.id, channelID, s.wallet.clientIP); err != nil {
 		return model.ErrWalletUnavailable
 	}
+	s.wallet.automaticEvidence = false // Routing retries start with the legacy rejection policy.
 	s.wallet.state = model.WalletDispatching
 	return nil
 }
@@ -199,7 +200,7 @@ func WalletResponse(info *relaycommon.RelayInfo, status int) error {
 	stage := model.WalletUnknown
 	if status == http.StatusSwitchingProtocols || status >= 200 && status < 300 {
 		stage = model.WalletAccepted
-	} else if !s.wallet.correlated && status >= 400 && status < 500 && status != 408 && status != 409 {
+	} else if !s.wallet.automaticEvidence && status >= 400 && status < 500 && status != 408 && status != 409 {
 		stage = model.WalletReserved
 	}
 	if s.wallet.state == stage {

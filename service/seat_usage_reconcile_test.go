@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/stretchr/testify/require"
 )
@@ -171,5 +173,103 @@ func TestSeatUsageTerminalSourceByProtocol(t *testing.T) {
 			}
 			require.Equal(t, want, evaluateV1(b, r).Disposition)
 		}
+	}
+}
+
+func TestSeatUsageShadowRejectedRefund(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 404, 422, 429, 408, 409} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			c, info := durableBillingFixture(t, 3000000)
+			require.NoError(t, model.MigrateSeatResetV2(model.DB))
+			path := filepath.Join(t.TempDir(), "usage.json")
+			cfg := usageSettings{Mode: "shadow", BaseURL: "http://codex2api:8080", Token: strings.Repeat("t", 40), Channels: map[string]int64{"203": 123}, Users: map[string]string{"201": strings.Repeat("a", 64)}}
+			data, _ := common.Marshal(cfg)
+			require.NoError(t, os.WriteFile(path, data, 0600))
+			t.Setenv("NEWAPI_C2_USAGE_CONFIG_FILE", path)
+			info.RequestId = common.GetUUID()
+			info.ApiKey = "fixture"
+			require.Nil(t, PreConsumeBilling(c, 100000, info))
+			require.Equal(t, 2900000, getUserQuota(t, 201))
+			require.NoError(t, WalletDispatch(info, 203))
+			req, _ := http.NewRequest("POST", cfg.BaseURL+"/v1/responses", nil)
+			req.Header.Set("Authorization", "Bearer "+info.ApiKey)
+			id, e := PrepareSeatUsage(req, info)
+			require.NoError(t, e)
+			require.Len(t, id, 32)
+			var a model.SeatUsageAttempt
+			require.NoError(t, model.DB.Where("id = ?", id).Take(&a).Error)
+			var policy frozenUsagePrice
+			require.NoError(t, common.UnmarshalJsonStr(a.Price, &policy))
+			require.False(t, policy.Automatic)
+			require.NoError(t, WalletResponse(info, status))
+			ambiguous := status == 408 || status == 409
+			require.Equal(t, ambiguous, WalletRetryUnsafe(info))
+			FinishSeatWallet(c, info)
+			FinishSeatWallet(c, info)
+			var op model.SeatWalletOperation
+			require.NoError(t, model.DB.Where("id = ?", a.OperationID).Take(&op).Error)
+			if ambiguous {
+				require.Equal(t, model.WalletUnknown, op.State)
+				require.Equal(t, 2900000, getUserQuota(t, 201))
+				return
+			}
+			require.Equal(t, model.WalletRefunded, op.State)
+			require.Equal(t, 3000000, getUserQuota(t, 201))
+		})
+	}
+}
+
+func TestSeatUsageCodexCLIPriceAndTools(t *testing.T) {
+	for _, tc := range []struct {
+		tools   string
+		allowed bool
+	}{
+		{`[{"type":"function","name":"exec_command"},{"type":"custom","name":"apply_patch","format":{"type":"grammar","syntax":"lark","definition":"sensitive-text"}},{"type":"local_shell"}]`, true},
+		{`[{"type":"web_search"}]`, false}, {`[{"type":"file_search"}]`, false},
+		{`[{"type":"custom","name":"apply_patch"},{"type":"image_generation"}]`, false},
+		{`[{"name":"no-type"}]`, false}, {`[{"type":"unknown"}]`, false}, {`{}`, false},
+	} {
+		b, r := usageV1(t)
+		var snap frozenUsagePrice
+		require.NoError(t, common.UnmarshalJsonStr(b.Attempts[0].Price, &snap))
+		body := []byte(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"not-saved"}]}],"stream":true,"tools":` + tc.tools + `}`)
+		info := &relaycommon.RelayInfo{PriceData: snap.Price, BillingRequestInput: &billingexpr.RequestInput{Body: body}}
+		price, e := freezeUsagePrice(info, false)
+		require.NoError(t, e)
+		require.NotContains(t, price, "sensitive-text")
+		require.NotContains(t, price, "not-saved")
+		b.Attempts[0].Price = price
+		d := evaluateV1(b, r)
+		if tc.allowed {
+			require.Equal(t, model.WalletSettled, d.Disposition)
+			require.Equal(t, 114, d.Entry.Quota)
+		} else {
+			require.Equal(t, "pending", d.Disposition)
+		}
+	}
+}
+
+func TestSeatUsageTierContract(t *testing.T) {
+	for _, tc := range []struct {
+		request, actual string
+		allow           bool
+	}{
+		{"", "standard", true}, {"auto", " STANDARD ", true}, {"standard", "default", true}, {"default", "auto", false},
+		{"fast", "priority", true}, {"priority", "fast", true}, {"ultrafast", "ULTRAFAST", true}, {"scale", "scale", true}, {"flex", "flex", true},
+		{"", "ultrafast", false}, {"priority", "ultrafast", false}, {"ultrafast", "priority", false}, {"", "priority", false}, {"", "unrecognized", false}, {"unknown", "unknown", false}, {"", "", false},
+	} {
+		b, r := usageV1(t)
+		var snap frozenUsagePrice
+		require.NoError(t, common.UnmarshalJsonStr(b.Attempts[0].Price, &snap))
+		body := []byte("{}")
+		if tc.request != "" {
+			body, _ = common.Marshal(map[string]string{"service_tier": tc.request})
+		}
+		info := &relaycommon.RelayInfo{PriceData: snap.Price, BillingRequestInput: &billingexpr.RequestInput{Body: body}}
+		price, e := freezeUsagePrice(info, true)
+		require.NoError(t, e)
+		b.Attempts[0].Price = price
+		r.Parts[0].Usage.Tier = tc.actual
+		require.Equal(t, tc.allow, evaluateV1(b, r).Disposition == model.WalletSettled, "%q => %q", tc.request, tc.actual)
 	}
 }

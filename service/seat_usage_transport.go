@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -42,32 +44,96 @@ type usageSettings struct {
 	Users    map[string]string `json:"users"`
 }
 
+// A single immutable snapshot for the relay hot path. After 250 ms recheck
+// file identity, permissions, size and mtime. A full reload also bounds the
+// lifetime of a same-size edit whose mtime was restored.
+const settingsTTL = 250 * time.Millisecond
+
+type usageSnapshot struct {
+	path            string
+	cfg             usageSettings
+	info            os.FileInfo
+	checked, loaded time.Time
+}
+type usageConfigCache struct {
+	mu      sync.Mutex
+	current atomic.Pointer[usageSnapshot]
+}
+
+var seatSettings usageConfigCache
+
 func readUsageSettings() (usageSettings, bool) {
-	var cfg usageSettings
-	path := os.Getenv("NEWAPI_C2_USAGE_CONFIG_FILE")
+	return seatSettings.get(os.Getenv("NEWAPI_C2_USAGE_CONFIG_FILE"), time.Now(), false)
+}
+
+// A cache hit must never authorize an automatic transaction after revocation.
+func checkUsageSettings() (usageSettings, bool) {
+	return seatSettings.get(os.Getenv("NEWAPI_C2_USAGE_CONFIG_FILE"), time.Now(), true)
+}
+func sameSettingsFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil && a.Mode() == b.Mode() && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+func (c *usageConfigCache) get(path string, now time.Time, force bool) (usageSettings, bool) {
+	if path == "" {
+		return usageSettings{}, false
+	}
+	fresh := func(s *usageSnapshot) bool {
+		return !force && s != nil && s.path == path && now.Sub(s.checked) >= 0 && now.Sub(s.checked) < settingsTTL
+	}
+	if s := c.current.Load(); fresh(s) {
+		return s.cfg, s.info != nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := c.current.Load()
+	if fresh(old) {
+		return old.cfg, old.info != nil
+	}
+	next := &usageSnapshot{path: path, checked: now}
+	defer c.current.Store(next)
 	if !filepath.IsAbs(path) {
-		return cfg, false
+		return usageSettings{}, false
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil || resolved != filepath.Clean(path) {
-		return cfg, false
+		return usageSettings{}, false
 	}
 	st, err := os.Lstat(path)
 	if err != nil || !st.Mode().IsRegular() || st.Size() > 65536 || runtime.GOOS != "windows" && st.Mode().Perm()&0077 != 0 {
-		return cfg, false
+		return usageSettings{}, false
+	}
+	if !force && old != nil && old.path == path && now.Sub(old.loaded) < 2*time.Second && sameSettingsFile(st, old.info) {
+		next.info, next.cfg, next.loaded = st, old.cfg, old.loaded
+		return next.cfg, true
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return cfg, false
+		return usageSettings{}, false
 	}
 	defer file.Close()
 	actual, err := file.Stat()
-	if err != nil || !os.SameFile(st, actual) {
-		return cfg, false
+	if err != nil || !sameSettingsFile(st, actual) {
+		return usageSettings{}, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, 65537))
-	if err != nil || len(raw) > 65536 || common.Unmarshal(raw, &cfg) != nil {
-		return cfg, false
+	if err != nil || int64(len(raw)) != actual.Size() {
+		return usageSettings{}, false
+	}
+	end, err := os.Lstat(path)
+	if err != nil || !sameSettingsFile(actual, end) {
+		return usageSettings{}, false
+	}
+	cfg, ok := parseUsageSettings(raw)
+	if !ok {
+		return usageSettings{}, false
+	}
+	next.info, next.cfg, next.loaded = end, cfg, now
+	return cfg, true
+}
+func parseUsageSettings(raw []byte) (usageSettings, bool) {
+	var cfg usageSettings
+	if common.Unmarshal(raw, &cfg) != nil {
+		return usageSettings{}, false
 	}
 	if cfg.Mode != "shadow" && cfg.Mode != "automatic" || cfg.BaseURL != "http://codex2api:8080" || !usageSecret.MatchString(cfg.Token) || len(cfg.Users) == 0 || len(cfg.Channels) == 0 {
 		return cfg, false
@@ -114,29 +180,66 @@ type frozenUsagePrice struct {
 	Tier        *billingexpr.BillingSnapshot
 	ServiceTier string
 	ExtraMeters bool
+	Automatic   bool // frozen dispatch policy; shadow observations never authorize later posting
 }
 
-func freezeUsagePrice(info *relaycommon.RelayInfo) (string, error) {
-	snap := frozenUsagePrice{Version: 1, Price: info.PriceData, Tier: info.TieredBillingSnapshot}
-	if req := info.BillingRequestInput; req != nil {
-		tier := gjson.GetBytes(req.Body, "service_tier").String()
-		switch tier {
-		case "", "default", "auto", "priority", "flex", "scale":
-			snap.ServiceTier = tier
-		default:
-			snap.ExtraMeters = true
+// C2 stores the observed tier in lower case. Keep fast and priority
+// equivalent only for validation. Never rewrite the frozen expression input.
+func usageTierClass(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "default", "auto", "standard":
+		return "default"
+	case "priority", "fast":
+		return "priority"
+	case "ultrafast":
+		return "ultrafast"
+	case "flex":
+		return "flex"
+	case "scale":
+		return "scale"
+	}
+	return ""
+}
+
+func tokenOnlyTools(tools gjson.Result) bool {
+	if !tools.Exists() {
+		return true
+	}
+	if !tools.IsArray() {
+		return false
+	}
+	ok := true
+	tools.ForEach(func(_, item gjson.Result) bool {
+		if !item.IsObject() {
+			ok = false
+			return false
 		}
-		for _, key := range []string{"tools.#.type", "modalities", "audio"} {
-			field := gjson.GetBytes(req.Body, key)
-			if key == "tools.#.type" {
-				for _, item := range field.Array() {
-					if item.String() != "function" {
-						snap.ExtraMeters = true
-					}
-				}
-			} else if field.Exists() {
+		switch item.Get("type").String() {
+		case "function", "custom", "local_shell":
+		// Executed locally by the client. Never retain names, grammars or arguments.
+		default:
+			ok = false
+		}
+		return ok
+	})
+	return ok
+}
+
+func freezeUsagePrice(info *relaycommon.RelayInfo, automatic bool) (string, error) {
+	snap := frozenUsagePrice{Automatic: automatic, Version: 1, Price: info.PriceData, Tier: info.TieredBillingSnapshot}
+	if req := info.BillingRequestInput; req != nil {
+		fields := gjson.GetManyBytes(req.Body, "service_tier", "tools", "modalities", "audio")
+		if tier := fields[0]; tier.Exists() {
+			// Only known literal enum values may be persisted. Preserve the original
+			// spelling because historical billing expressions may test this field.
+			if tier.Type != gjson.String || len(tier.String()) > 32 || usageTierClass(tier.String()) == "" {
 				snap.ExtraMeters = true
+			} else {
+				snap.ServiceTier = tier.String()
 			}
+		}
+		if !tokenOnlyTools(fields[1]) || fields[2].Exists() || fields[3].Exists() {
+			snap.ExtraMeters = true
 		}
 	}
 	if strings.Contains(info.OriginModelName, "search-preview") {
@@ -190,17 +293,25 @@ func PrepareSeatUsage(req *http.Request, info *relaycommon.RelayInfo) (string, e
 	if name == "" {
 		name = info.OriginModelName
 	}
-	price, err := freezeUsagePrice(info)
+	automatic := cfg.Mode == "automatic"
+	price, err := freezeUsagePrice(info, automatic)
 	if err != nil {
+		if !automatic {
+			return "", nil
+		}
 		return "", err
 	}
 	a := model.SeatUsageAttempt{ID: common.GetUUID(), OperationID: DurableWalletID(info), UserID: info.UserId, TokenID: info.TokenId, ChannelID: info.ChannelId, APIKeyID: key, SeatGroup: info.UserGroup, Binding: binding, SubscriptionID: info.SubscriptionId, RequestID: info.RequestId, ModelName: info.OriginModelName, UpstreamModel: name, Protocol: protocol, Price: price}
 	if err = model.RegisterSeatUsageAttempt(req.Context(), a); err != nil {
+		if !automatic {
+			common.SysLog("[seat_wallet] component=usage event=shadow_attempt_skipped")
+			return "", nil
+		}
 		return "", err
 	}
 	s := durableSession(info)
 	s.mu.Lock()
-	s.wallet.correlated = true
+	s.wallet.automaticEvidence = automatic
 	s.mu.Unlock()
 	req.Header.Del("X-Request-Id")
 	req.Header.Set(evidenceRequestHeader, a.RequestID)

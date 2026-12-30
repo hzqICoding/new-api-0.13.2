@@ -430,7 +430,7 @@ func (in SeatResetRequest) commit(ctx context.Context, action string, gate *rese
 }
 
 // The gateway cannot synthesize ownership from time proximity. Any missing
-// ledger link, task correction, out-of-order log or late previous-cycle
+// ledger link, unresolved correction, out-of-order log or late previous-cycle
 // operation makes this boundary unsafe to use for an entitlement grant.
 func cycleBoundary(tx *gorm.DB, id int, group string, start, high int64) (int64, error) {
 	if start == 0 {
@@ -443,8 +443,14 @@ func cycleBoundary(tx *gorm.DB, id int, group string, start, high int64) (int64,
 	if err := tx.Model(&Log{}).Where("user_id = ? AND type = ? AND created_at < ?", id, LogTypeConsume, start).Select("COALESCE(MAX(id), 0)").Scan(&low).Error; err != nil {
 		return 0, err
 	}
+	// The watermark indexes consumption only. A pre-period refund may have
+	// any ID relative to low, including when there was no previous consumption.
+	// A current refund still needs review: CP aggregates positive consume rows.
+	if low > high {
+		return 0, ErrWalletBusy
+	}
 	var bad, logs int64
-	if err := tx.Model(&Log{}).Where("user_id = ? AND ((type = ? AND id <= ? AND created_at >= ?) OR (type = ? AND (id > ? OR created_at >= ?)))", id, LogTypeConsume, low, start, LogTypeRefund, low, start).Limit(1).Select("id").Scan(&bad).Error; err != nil {
+	if err := tx.Model(&Log{}).Where("user_id = ? AND created_at >= ? AND ((type = ? AND id <= ?) OR type = ?)", id, start, LogTypeConsume, low, LogTypeRefund).Limit(1).Select("id").Scan(&bad).Error; err != nil {
 		return 0, err
 	}
 	if bad != 0 {
@@ -456,15 +462,166 @@ func cycleBoundary(tx *gorm.DB, id int, group string, start, high int64) (int64,
 	if err := tx.Model(&Log{}).Where("user_id = ? AND type = ? AND id > ? AND id <= ?", id, LogTypeConsume, low, high).Count(&logs).Error; err != nil {
 		return 0, err
 	}
-	var counts struct{ N, DistinctLogs, Matches int64 }
+	var counts struct{ N, DistinctLogs, Matches, Transfers, Tasks int64 }
 	err := tx.Table("seat_wallet_operations AS w").Joins("LEFT JOIN logs AS l ON l.id = w.log_id").
 		Where("w.user_id = ? AND w.log_id > ? AND w.log_id <= ?", id, low, high).
-		Select("COUNT(*) AS n, COUNT(DISTINCT w.log_id) AS distinct_logs, COALESCE(SUM(CASE WHEN w.state = ? AND w.seat_group = ? AND w.created_at >= ? AND w.task_ref = '' AND ? = w.seat_group AND l.type = ? AND l.user_id = w.user_id AND l.token_id = w.token_id AND l.channel_id = w.channel_id AND l.quota = w.actual_quota AND l.request_id = w.request_id THEN 1 ELSE 0 END),0) AS matches", WalletSettled, group, start, clause.Column{Table: "l", Name: "group"}, LogTypeConsume).Scan(&counts).Error
+		Select("COUNT(*) AS n, COUNT(DISTINCT w.log_id) AS distinct_logs, "+
+			"COALESCE(SUM(CASE WHEN w.state = ? AND w.created_at >= ? AND l.created_at >= ? AND ? = w.seat_group AND l.type = ? AND l.user_id = w.user_id AND l.token_id = w.token_id AND l.channel_id = w.channel_id AND l.quota = w.actual_quota AND l.request_id = w.request_id THEN 1 ELSE 0 END),0) AS matches, "+
+			"COALESCE(SUM(CASE WHEN w.seat_group <> ? THEN 1 ELSE 0 END),0) AS transfers, "+
+			"COALESCE(SUM(CASE WHEN w.task_ref <> '' OR w.adjustment <> '' THEN 1 ELSE 0 END),0) AS tasks",
+			WalletSettled, start, start, clause.Column{Table: "l", Name: "group"}, LogTypeConsume, group).Scan(&counts).Error
 	if err != nil {
 		return 0, err
 	}
-	if counts.N != logs || counts.DistinctLogs != logs || counts.Matches != logs {
+	if counts.N != counts.DistinctLogs || counts.N != counts.Matches {
+		return 0, ErrWalletBusy
+	}
+	if counts.Transfers > 0 {
+		if err := verifyCycleTransfers(tx, id, group, low, high); err != nil {
+			return 0, err
+		}
+	}
+	var extra int64
+	if counts.Tasks > 0 {
+		extra, err = verifyCycleTasks(tx, id, start, low, high)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if counts.N+extra != logs {
 		return 0, ErrWalletBusy
 	}
 	return low, nil
+}
+
+// A completed task is safe when it has a final receipt, and any additional
+// charge is linked to exactly one distinct in-period consumption log.
+func verifyCycleTasks(tx *gorm.DB, id int, start, low, high int64) (int64, error) {
+	var tasks []SeatWalletOperation
+	q := tx.Select("task_ref", "adjustment", "actual_quota", "adjusted_quota", "adjustment_log_id", "log_id", "token_id", "channel_id", "seat_group", "request_id").
+		Where("user_id = ? AND log_id > ? AND log_id <= ? AND (task_ref <> '' OR adjustment <> '')", id, low, high)
+	if e := q.Find(&tasks).Error; e != nil {
+		return 0, e
+	}
+	extra := map[int]SeatWalletOperation{}
+	for _, w := range tasks {
+		kind, raw, ok := strings.Cut(w.TaskRef, ":")
+		tid, err := strconv.ParseInt(raw, 10, 64)
+		if !ok || err != nil || tid <= 0 || (kind != "task" && kind != "mj") || w.Adjustment != "task" || w.AdjustedQuota < w.ActualQuota || w.ActualQuota < 0 || w.AdjustedQuota > MaxSeatWalletOperationQuota {
+			return 0, ErrWalletBusy
+		}
+		if w.AdjustedQuota == w.ActualQuota {
+			if w.AdjustmentLogID != 0 {
+				return 0, ErrWalletBusy
+			}
+			continue
+		}
+		if _, dup := extra[w.AdjustmentLogID]; dup || w.AdjustmentLogID <= w.LogID || int64(w.AdjustmentLogID) > high {
+			return 0, ErrWalletBusy
+		}
+		extra[w.AdjustmentLogID] = w
+	}
+	keys := make([]int, 0, len(extra))
+	for k := range extra {
+		keys = append(keys, k)
+	}
+	for len(keys) > 0 {
+		size := min(len(keys), 250)
+		ids := keys[:size]
+		keys = keys[size:]
+		var overlap int64
+		if e := tx.Model(&SeatWalletOperation{}).Where("user_id=? AND log_id IN ?", id, ids).Count(&overlap).Error; e != nil {
+			return 0, e
+		}
+		if overlap != 0 {
+			return 0, ErrWalletBusy
+		}
+		var rows []Log
+		if e := tx.Select("id", "user_id", "group", "token_id", "channel_id", "request_id", "quota", "type", "created_at").Where("id IN ?", ids).Find(&rows).Error; e != nil {
+			return 0, e
+		}
+		if len(rows) != size {
+			return 0, ErrWalletBusy
+		}
+		for _, l := range rows {
+			w := extra[l.Id]
+			if l.UserId != id || l.Group != w.SeatGroup || l.TokenId != w.TokenID || l.ChannelId != w.ChannelID || l.RequestId != w.RequestID || l.Type != LogTypeConsume || l.CreatedAt < start || l.Quota != w.AdjustedQuota-w.ActualQuota {
+				return 0, ErrWalletBusy
+			}
+		}
+	}
+	return int64(len(extra)), nil
+}
+
+// A group name alone proves nothing. Follow committed old -> new token IDs
+// for this user only, including multiple moves. No credential data is read.
+func verifyCycleTransfers(tx *gorm.DB, id int, group string, low, high int64) error {
+	type segment struct {
+		TokenID   int
+		SeatGroup string
+	}
+	var from []segment
+	if e := tx.Model(&SeatWalletOperation{}).Distinct("token_id", "seat_group").Where("user_id = ? AND log_id > ? AND log_id <= ? AND seat_group <> ?", id, low, high, group).Find(&from).Error; e != nil {
+		return e
+	}
+	var history []SeatTransferOperation
+	if e := tx.Select("source_group", "target_group", "tokens_json").Where("user_id = ? AND state = ?", id, seatTransferCommitted).Find(&history).Error; e != nil {
+		return e
+	}
+	next := map[int]segment{}
+	groups := map[int]string{}
+	origins := map[int]bool{}
+	for _, op := range history {
+		var pairs []seatTransferToken
+		if !IsCarpoolSeatGroup(op.SourceGroup) || !IsCarpoolSeatGroup(op.TargetGroup) || op.SourceGroup == op.TargetGroup || common.UnmarshalJsonStr(op.TokensJSON, &pairs) != nil {
+			return ErrWalletBusy
+		}
+		for _, p := range pairs {
+			if _, exists := next[p.OldID]; exists || origins[p.NewID] || p.OldID <= 0 || p.NewID <= p.OldID {
+				return ErrWalletBusy
+			}
+			origins[p.NewID] = true
+			groups[p.OldID] = op.SourceGroup
+			next[p.OldID] = segment{p.NewID, op.TargetGroup}
+		}
+	}
+	required := map[int]string{}
+	for _, s := range from {
+		for {
+			required[s.TokenID] = s.SeatGroup
+			dst, ok := next[s.TokenID]
+			if !ok {
+				break
+			}
+			if groups[s.TokenID] != s.SeatGroup {
+				return ErrWalletBusy
+			}
+			s = dst
+		}
+		if s.SeatGroup != group {
+			return ErrWalletBusy
+		}
+	}
+	ids := make([]int, 0, len(required))
+	for k := range required {
+		ids = append(ids, k)
+	}
+	for len(ids) > 0 {
+		n := min(len(ids), 250)
+		var rows []Token
+		if e := tx.Unscoped().Select("id", "group", "deleted_at").Where("user_id=? AND id IN ?", id, ids[:n]).Find(&rows).Error; e != nil {
+			return e
+		}
+		if len(rows) != n {
+			return ErrWalletBusy
+		}
+		for _, t := range rows {
+			_, moved := next[t.Id]
+			if t.Group != required[t.Id] || moved && !t.DeletedAt.Valid {
+				return ErrWalletBusy
+			}
+		}
+		ids = ids[n:]
+	}
+	return nil
 }

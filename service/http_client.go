@@ -16,9 +16,10 @@ import (
 )
 
 var (
-	httpClient      *http.Client
-	proxyClientLock sync.Mutex
-	proxyClients    = make(map[string]*http.Client)
+	httpClient       *http.Client
+	usageRelayClient *http.Client
+	proxyClientLock  sync.Mutex
+	proxyClients     = make(map[string]*http.Client)
 )
 
 func checkRedirect(req *http.Request, via []*http.Request) error {
@@ -33,6 +34,20 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+// The private evidence transport never inherits environment proxies or
+// follows a redirect. Clone once at client initialization, not per request.
+func newUsageRelayClient(base *http.Transport, timeout time.Duration) *http.Client {
+	direct := base.Clone()
+	direct.Proxy = nil
+	direct.DisableKeepAlives = false
+	if direct.IdleConnTimeout == 0 {
+		direct.IdleConnTimeout = 90 * time.Second
+	}
+	return &http.Client{Transport: direct, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func UsageRelayClient() *http.Client { return usageRelayClient }
+
 func InitHttpClient() {
 	transport := &http.Transport{
 		MaxIdleConns:        common.RelayMaxIdleConns,
@@ -44,6 +59,10 @@ func InitHttpClient() {
 		transport.TLSClientConfig = common.InsecureTLSConfig
 	}
 
+	if usageRelayClient != nil {
+		usageRelayClient.CloseIdleConnections()
+	}
+	usageRelayClient = newUsageRelayClient(transport, time.Duration(common.RelayTimeout)*time.Second)
 	if common.RelayTimeout == 0 {
 		httpClient = &http.Client{
 			Transport:     transport,
