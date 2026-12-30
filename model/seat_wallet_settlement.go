@@ -29,7 +29,7 @@ func FinalizeSeatWalletTask(ctx context.Context, id string, actual int, log *Log
 	return finalizeWallet(ctx, id, WalletSettled, actual, log, false, task)
 }
 func finalizeWallet(ctx context.Context, id, state string, actual int, log *Log, manual bool, attachment ...any) error {
-	if actual < 0 || actual > math.MaxInt32 {
+	if actual < 0 || actual > MaxSeatWalletOperationQuota {
 		return ErrWalletConflict
 	}
 	return mutateWallet(ctx, id, func(tx *gorm.DB, op *SeatWalletOperation, user *User) error {
@@ -119,7 +119,7 @@ func writeWalletLog(tx *gorm.DB, user *User, entry *Log) error {
 			}
 		}
 		used, ok := seatTransferQuotaSum(user.UsedQuota, int64(entry.Quota))
-		if !ok || user.RequestCount == math.MaxInt32 {
+		if !ok || user.RequestCount < 0 || user.RequestCount == math.MaxInt64 {
 			return ErrWalletConflict
 		}
 		if err := tx.Unscoped().Model(user).Updates(map[string]any{"used_quota": used, "request_count": user.RequestCount + 1}).Error; err != nil {

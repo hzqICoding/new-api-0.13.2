@@ -2,7 +2,6 @@ package model
 
 import (
 	"errors"
-	"math"
 	"slices"
 	"time"
 
@@ -55,7 +54,7 @@ type SeatTransferResult struct {
 }
 
 func (in SeatTransferInput) Valid() bool {
-	if in.CeilingQuota != nil && (*in.CeilingQuota < 0 || *in.CeilingQuota > math.MaxInt32) {
+	if in.CeilingQuota != nil && *in.CeilingQuota < 0 {
 		return false
 	}
 	switch in.Action {

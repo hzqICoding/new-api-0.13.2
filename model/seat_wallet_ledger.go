@@ -15,6 +15,10 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+// MaxSeatWalletOperationQuota limits one request (including all frames of a
+// realtime session) or task. Balances and lifetime counters use signed BIGINT.
+const MaxSeatWalletOperationQuota = math.MaxInt32
+
 const (
 	WalletReserved    = "reserved"
 	WalletDispatching = "dispatching"
@@ -156,7 +160,7 @@ func walletOpen(tx *gorm.DB, userID int, exclusiveOnly bool) (bool, error) {
 
 func BeginSeatWallet(ctx context.Context, in SeatWalletOperation) error {
 	if !DurableSeatWalletEnabled() || len(in.ID) != 64 || len(in.Fingerprint) != 64 || in.UserID <= 0 || in.TokenID <= 0 ||
-		!IsCarpoolSeatGroup(in.SeatGroup) || in.ReservedQuota < 0 || in.ReservedQuota > math.MaxInt32 {
+		!IsCarpoolSeatGroup(in.SeatGroup) || in.ReservedQuota < 0 || in.ReservedQuota > MaxSeatWalletOperationQuota {
 		return ErrWalletConflict
 	}
 	err := walletTx(ctx, func(tx *gorm.DB) error {
@@ -325,7 +329,7 @@ func mutateWallet(ctx context.Context, id string, fn func(*gorm.DB, *SeatWalletO
 // ResizeSeatWallet uses absolute targets. Reducing a reservation is allowed
 // only for an explicit, matching undo before an upstream could have accepted.
 func ResizeSeatWallet(ctx context.Context, id string, from, to int) error {
-	if from < 0 || to < 0 || to > math.MaxInt32 {
+	if from < 0 || to < 0 || to > MaxSeatWalletOperationQuota {
 		return ErrWalletConflict
 	}
 	return mutateWallet(ctx, id, func(tx *gorm.DB, op *SeatWalletOperation, user *User) error {

@@ -119,7 +119,7 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	if s := durableSession(relayInfo); s != nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if quota < 0 || s.wallet.progress > math.MaxInt32-quota {
+		if quota < 0 || s.wallet.progress > model.MaxSeatWalletOperationQuota-quota {
 			return model.ErrWalletConflict
 		}
 		if err := s.reserveWalletLocked(s.wallet.progress + quota); err != nil {

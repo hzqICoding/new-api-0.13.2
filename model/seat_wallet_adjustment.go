@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +15,7 @@ import (
 // violation fee after a confirmed refund. The target is absolute: a retry
 // cannot apply a delta to an already adjusted amount.
 func AdjustSeatWallet(ctx context.Context, id, kind, taskRef string, target int, entry Log) error {
-	if target < 0 || target > math.MaxInt32 {
+	if target < 0 || target > MaxSeatWalletOperationQuota {
 		return ErrWalletConflict
 	}
 	return mutateWallet(ctx, id, func(tx *gorm.DB, op *SeatWalletOperation, user *User) error {

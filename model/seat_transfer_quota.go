@@ -72,8 +72,13 @@ func (entries *seatTransferQuotaChanges) applyToken(tx *gorm.DB, token *Token) e
 	return tx.Model(token).Updates(map[string]any{"remain_quota": remain, "used_quota": used, "accessed_time": token.AccessedTime}).Error
 }
 
+// Quota fields use Go int for signed BIGINT columns.
+const _ int = math.MaxInt64
+
 func seatTransferQuotaSum(initial int, delta int64) (int, bool) {
-	if delta > math.MaxInt32-int64(initial) || delta < math.MinInt32-int64(initial) {
+	// Check only the bound in the direction of the change. Never negate MinInt64.
+	if (delta > 0 && int64(initial) > math.MaxInt64-delta) ||
+		(delta < 0 && int64(initial) < math.MinInt64-delta) {
 		return 0, false
 	}
 	return int(int64(initial) + delta), true

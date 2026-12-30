@@ -1,7 +1,6 @@
 package model
 
 import (
-	"math"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -99,18 +98,11 @@ func ApplyAdminQuotaReset(in AdminQuotaResetInput) (result AdminQuotaResetResult
 		if err := guardWalletMutation(tx, &user); err != nil {
 			return err
 		}
-		current := int64(user.Quota)
-		if in.DeltaQuota > 0 && current > math.MaxInt64-in.DeltaQuota || in.DeltaQuota < 0 && current < math.MinInt64-in.DeltaQuota {
+		sum, ok := seatTransferQuotaSum(user.Quota, in.DeltaQuota)
+		if !ok {
 			return ErrAdminResourceConflict
 		}
-		next := current + in.DeltaQuota
-		if next > in.CeilingQuota {
-			next = in.CeilingQuota
-		}
-		// User.Quota is an SQL INT on MySQL/PostgreSQL; keep SQLite behavior equal.
-		if next < math.MinInt32 || next > math.MaxInt32 {
-			return ErrAdminResourceConflict
-		}
+		next := min(int64(sum), in.CeilingQuota)
 		if err := tx.Model(&user).UpdateColumn("quota", next).Error; err != nil {
 			return err
 		}
