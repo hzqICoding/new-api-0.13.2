@@ -40,11 +40,12 @@ var (
 )
 
 type usageSettings struct {
-	Mode     string            `json:"mode"`
-	BaseURL  string            `json:"base_url"`
-	Token    string            `json:"service_token"`
-	Channels map[string]int64  `json:"channels"`
-	Users    map[string]string `json:"users"`
+	Cancel   model.CancelBudget `json:"cancel_499,omitempty"`
+	Mode     string             `json:"mode"`
+	BaseURL  string             `json:"base_url"`
+	Token    string             `json:"service_token"`
+	Channels map[string]int64   `json:"channels"`
+	Users    map[string]string  `json:"users"`
 }
 
 // A single immutable snapshot for the relay hot path. After 250 ms recheck
@@ -134,7 +135,7 @@ func (c *usageConfigCache) get(path string, now time.Time, force bool) (usageSet
 	return cfg, true
 }
 func parseUsageSettings(raw []byte) (usageSettings, bool) {
-	var cfg usageSettings
+	cfg := usageSettings{Cancel: model.CancelBudget{MaxTokens: 1500, HourCount: 12, DayCount: 40, HourTokens: 6000, DayTokens: 15000}}
 	if common.Unmarshal(raw, &cfg) != nil {
 		return usageSettings{}, false
 	}

@@ -168,6 +168,7 @@ func usageInFlight(op *SeatWalletOperation) bool {
 }
 
 type SeatUsageDecision struct {
+	Cancel      *CancelDecision
 	Disposition string
 	Digest      string
 	Entry       Log
@@ -185,7 +186,8 @@ func CommitSeatUsage(ctx context.Context, b SeatUsageBatch, d SeatUsageDecision,
 	if len(b.Attempts) == 0 || len(d.Digest) != 64 || resetWriter() == 0 {
 		return ErrWalletUnavailable
 	}
-	return mutateWallet(ctx, b.Wallet.ID, func(tx *gorm.DB, op *SeatWalletOperation, user *User) error {
+	var outcome string
+	err := mutateWallet(ctx, b.Wallet.ID, func(tx *gorm.DB, op *SeatWalletOperation, user *User) error {
 		if op.Version != b.Wallet.Version || op.State != b.Wallet.State || user.Group != op.SeatGroup || usageInFlight(op) {
 			return ErrWalletBusy
 		}
@@ -203,6 +205,14 @@ func CommitSeatUsage(ctx context.Context, b SeatUsageBatch, d SeatUsageDecision,
 		}
 		var dispatches int64
 		if err := tx.Model(&SeatWalletEvent{}).Where("operation_id = ? AND action = ?", op.ID, WalletDispatching).Count(&dispatches).Error; err != nil {
+			return err
+		}
+		if d.Cancel != nil {
+			if !automatic || dispatches != 1 || len(attempts) != 1 {
+				return ErrWalletConflict
+			}
+			var err error
+			outcome, err = commitCancel(tx, op, user, attempts[0], d)
 			return err
 		}
 		disposition := d.Disposition
@@ -251,4 +261,8 @@ func CommitSeatUsage(ctx context.Context, b SeatUsageBatch, d SeatUsageDecision,
 		}
 		return AssertWriterLease(tx)
 	})
+	if err == nil && outcome != "" {
+		reportCancel(ctx, outcome)
+	}
+	return err
 }

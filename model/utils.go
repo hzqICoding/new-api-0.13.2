@@ -50,7 +50,14 @@ func addNewRecord(type_ int, id int, value int) {
 	}
 }
 
+var batchCycle sync.Mutex
+
+// Serialize the final flush with an already running periodic update.
+func FlushFinalBatch() { batchUpdate() }
+
 func batchUpdate() {
+	batchCycle.Lock()
+	defer batchCycle.Unlock()
 	// check if there's any data to update
 	hasData := false
 	for i := 0; i < BatchUpdateTypeCount; i++ {

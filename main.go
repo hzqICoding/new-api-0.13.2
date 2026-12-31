@@ -156,7 +156,7 @@ func main() {
 	defer stopAdmission()
 	admission.Start(admissionCtx)
 	middleware.StartSeatPacing(admissionCtx)
-	service.StartSeatUsage(admissionCtx)
+	usageDone := service.StartSeatUsage(admissionCtx)
 	server := gin.New()
 	server.Use(func(c *gin.Context) {
 		if !model.WriterLeaseReady() {
@@ -220,10 +220,24 @@ func main() {
 	if path := os.Getenv("NEWAPI_DRAIN_PROOF_FILE"); path != "" {
 		err = drainproof.Serve(path, ":"+port, server.Handler(), func() { common.SysError("[ingress] event=drain_proof_failed") })
 	} else {
-		err = server.Run(":" + port)
+		err = drainproof.GracefulServe(":"+port, server.Handler())
 	}
 	if err != nil {
-		common.FatalLog("failed to start HTTP server: " + err.Error())
+		common.SysError("[ingress] event=server_exit_error")
+	} else {
+		common.SysLog("[ingress] event=drained")
+	}
+	stopAdmission()
+	select {
+	case <-usageDone:
+	case <-time.After(4 * time.Second):
+		common.SysError("[seat_wallet] component=usage event=shutdown_timeout")
+	}
+	if common.BatchUpdateEnabled {
+		model.FlushFinalBatch()
+	}
+	if err != nil {
+		common.FatalLog("HTTP server shutdown or startup failed: " + err.Error())
 	}
 }
 

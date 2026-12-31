@@ -45,22 +45,23 @@ type c2Usage struct {
 	Source             string `json:"source"`
 }
 type c2Part struct {
-	RequestedModel string   `json:"requested_model"`
-	EffectiveModel string   `json:"effective_model"`
-	ID             string   `json:"c2_request_id"`
-	Round          *int     `json:"round"`
-	Seq            *int     `json:"upstream_seq"`
-	AccountID      *int64   `json:"account_id"`
-	Model          string   `json:"model"`
-	Protocol       string   `json:"protocol"`
-	Forwarded      *bool    `json:"forwarded"`
-	Terminal       string   `json:"terminal"`
-	Settled        bool     `json:"settled"`
-	Complete       bool     `json:"complete"`
-	Authoritative  bool     `json:"authoritative"`
-	Free           *bool    `json:"explicit_no_charge"`
-	At             int64    `json:"completed_at_ms"`
-	Usage          *c2Usage `json:"usage"`
+	Cancel         *cancelProof `json:"cancel,omitempty"`
+	RequestedModel string       `json:"requested_model"`
+	EffectiveModel string       `json:"effective_model"`
+	ID             string       `json:"c2_request_id"`
+	Round          *int         `json:"round"`
+	Seq            *int         `json:"upstream_seq"`
+	AccountID      *int64       `json:"account_id"`
+	Model          string       `json:"model"`
+	Protocol       string       `json:"protocol"`
+	Forwarded      *bool        `json:"forwarded"`
+	Terminal       string       `json:"terminal"`
+	Settled        bool         `json:"settled"`
+	Complete       bool         `json:"complete"`
+	Authoritative  bool         `json:"authoritative"`
+	Free           *bool        `json:"explicit_no_charge"`
+	At             int64        `json:"completed_at_ms"`
+	Usage          *c2Usage     `json:"usage"`
 }
 type usageRoot struct {
 	RejectionCode string `json:"rejection_code,omitempty"`
@@ -327,6 +328,13 @@ func decideUsage(b model.SeatUsageBatch, results map[usageKey]usageRoot) model.S
 		if part.Protocol != r.Protocol || !part.Authoritative || !part.Complete || !part.Settled || part.At < r.Started || part.At > r.Finished || part.Free == nil || part.Forwarded == nil || part.Seq == nil || part.Round == nil || part.AccountID == nil || part.ID != r.ID || *part.Round != 0 {
 			return pending
 		}
+		if part.Cancel != nil || part.Terminal == "downstream_cancelled_499" {
+			decision.Cancel = cancelDecision(b, r, part, time.Now())
+			if decision.Cancel == nil {
+				return pending
+			}
+			return decision
+		}
 		if *part.Free && !*part.Forwarded && part.Terminal == "not_forwarded" && *part.Seq == 0 && part.Usage == nil {
 			continue
 		}
@@ -398,7 +406,15 @@ func reconcileUsagePass(ctx context.Context, cfg usageSettings, userID int, retr
 				automatic = false
 			}
 		}
-		if err = model.CommitSeatUsage(context.Background(), b, d, automatic); err != nil {
+		if d.Cancel != nil {
+			if automatic && current.Cancel.Valid() {
+				d.Cancel.Budget = current.Cancel
+			} else {
+				d.Cancel = nil
+				d.Disposition = "pending"
+			}
+		}
+		if err = model.CommitSeatUsage(ctx, b, d, automatic); err != nil {
 			failed = true
 		}
 	}
@@ -408,11 +424,14 @@ func reconcileUsagePass(ctx context.Context, cfg usageSettings, userID int, retr
 	return nil
 }
 
-func StartSeatUsage(ctx context.Context) {
+func StartSeatUsage(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
 	if strings.TrimSpace(os.Getenv("NEWAPI_C2_USAGE_CONFIG_FILE")) == "" {
-		return
+		close(done)
+		return done
 	}
 	go func() {
+		defer close(done)
 		tick := time.NewTicker(time.Minute)
 		defer tick.Stop()
 		for {
@@ -426,4 +445,5 @@ func StartSeatUsage(ctx context.Context) {
 			}
 		}
 	}()
+	return done
 }

@@ -154,5 +154,5 @@ func Serve(path, addr string, handler http.Handler, warn func()) error {
 			}
 		}
 	}()
-	return s.Serve(listener{l})
+	return serveSignals(s, listener{l})
 }

@@ -103,7 +103,7 @@ func MigrateSeatResetV2(db *gorm.DB) error {
 	if db == nil || os.Getenv("LOG_SQL_DSN") != "" {
 		return ErrWalletUnavailable
 	}
-	return db.AutoMigrate(&SeatResetIntent{}, &SeatUsageAttempt{})
+	return db.AutoMigrate(&SeatResetIntent{}, &SeatUsageAttempt{}, &SeatCancelReceipt{})
 }
 
 func (in SeatResetRequest) result(state string) SeatResetResult {

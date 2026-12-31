@@ -14,12 +14,14 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/internal/seatpace"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 )
 
 // PerformanceStats 性能统计信息
 type PerformanceStats struct {
-	SeatPacing seatpace.Stats `json:"seat_pacing"`
+	Cancel499  map[string]uint64 `json:"cancel_499"`
+	SeatPacing seatpace.Stats    `json:"seat_pacing"`
 	// 缓存统计
 	CacheStats common.DiskCacheStats `json:"cache_stats"`
 	// 系统内存统计
@@ -122,6 +124,7 @@ func GetPerformanceStats(c *gin.Context) {
 	diskSpaceInfo = common.GetDiskSpaceInfo()
 
 	stats := PerformanceStats{
+		Cancel499:  model.Cancel499Stats(),
 		CacheStats: cacheStats,
 		SeatPacing: seatpace.Default.Snapshot(),
 		MemoryStats: MemoryStats{

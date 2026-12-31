@@ -76,7 +76,11 @@ func AdminSeatResetV2(c *gin.Context) {
 	}
 	if action == "prepare" && model.ResetV2Selected(id) && model.ResetV2Actor(in.ActorID) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 4*time.Second)
-		_ = service.ReconcileSeatUsage(ctx, id)
+		// Preflight ignores the minute worker's due_at for this user, but
+		// must never bypass the final transactional unknown/transfer check.
+		if err := service.ReconcileSeatUsage(ctx, id); err != nil {
+			common.SysLog("[seat_wallet] component=cancel499 event=prepare_review_pending")
+		}
 		cancel()
 	}
 	result, err := model.SeatResetV2(c.Request.Context(), action, in)
