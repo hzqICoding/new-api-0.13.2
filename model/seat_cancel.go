@@ -27,9 +27,10 @@ type SeatCancelReceipt struct {
 }
 
 const (
-	CancelWaived        = "cancel499_waived"
-	CancelReview        = "cancel499_review"
-	CancelStartMS int64 = 1798660220807
+	CancelWaived                = "cancel499_waived"
+	CancelReview                = "cancel499_review"
+	LegacyStaticMaxTokens int64 = 300
+	CancelStartMS         int64 = 1798660220807
 )
 
 type CancelBudget struct {
@@ -114,6 +115,8 @@ func commitCancel(tx *gorm.DB, op *SeatWalletOperation, user *User, a SeatUsageA
 		Automatic, ExtraMeters bool
 		Version                int
 		ExtraMeterReason       string
+		ImageDeclared          bool
+		WebSearch              *struct{ Price *float64 }
 	}
 	now := time.Now()
 	if op.ReservedQuota > MaxSeatWalletOperationQuota || !c.Budget.Valid() || (c.Source != "stream_499_v1" && c.Source != "legacy_usage_499") ||
@@ -124,6 +127,17 @@ func commitCancel(tx *gorm.DB, op *SeatWalletOperation, user *User, a SeatUsageA
 		op.RequestID == "" || a.DueAt <= 0 || d.Entry.Quota != 0 || d.Disposition != WalletRefunded {
 		return "", ErrWalletConflict
 	}
+	// Work on a private policy copy. Concurrent foreground and periodic
+	// checks can share the same decision and must not mutate each other.
+	bounded := *c
+	if c.Source == "legacy_usage_499" {
+		if a.Protocol != "responses" || frozen.WebSearch != nil && (frozen.WebSearch.Price == nil || *frozen.WebSearch.Price < 0) {
+			return "", ErrWalletConflict
+		}
+		if frozen.WebSearch != nil || frozen.ImageDeclared {
+			bounded.Budget.MaxTokens = min(c.Budget.MaxTokens, LegacyStaticMaxTokens)
+		}
+	}
 	var existing Log
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("user_id = ? AND type = ? AND request_id = ?", op.UserID, LogTypeConsume, op.RequestID).Take(&existing).Error
 	if err == nil {
@@ -132,7 +146,7 @@ func commitCancel(tx *gorm.DB, op *SeatWalletOperation, user *User, a SeatUsageA
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return "", err
 	}
-	outcome, err := cancelOutcome(tx, op.UserID, now.Unix(), c)
+	outcome, err := cancelOutcome(tx, op.UserID, now.Unix(), &bounded)
 	if err != nil {
 		return "", err
 	}

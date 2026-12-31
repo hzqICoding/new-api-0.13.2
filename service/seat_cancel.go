@@ -37,8 +37,10 @@ func cancelDecision(b model.SeatUsageBatch, root usageRoot, part c2Part, now tim
 		return nil
 	}
 	if c.Source == "legacy_usage_499" {
-		// Old aggregate logs cannot disprove a separately priced tool invocation.
-		if part.Protocol != "responses" || price.ImageDeclared || price.WebSearch != nil && (price.WebSearch.Price == nil || *price.WebSearch.Price != 0) {
+		// This is a capped legacy concession, never evidence that a declared
+		// tool executed for free. commitCancel rechecks the frozen price under
+		// the wallet lock and further caps static tool declarations at 300.
+		if part.Protocol != "responses" || price.WebSearch != nil && (price.WebSearch.Price == nil || *price.WebSearch.Price < 0) {
 			return nil
 		}
 	}

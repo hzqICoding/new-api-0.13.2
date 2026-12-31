@@ -64,7 +64,8 @@ type c2Part struct {
 	Usage          *c2Usage     `json:"usage"`
 }
 type usageRoot struct {
-	RejectionCode string `json:"rejection_code,omitempty"`
+	LegacyNoForward bool   `json:"legacy_no_forward,omitempty"`
+	RejectionCode   string `json:"rejection_code,omitempty"`
 	usageKey
 	ID       string   `json:"c2_request_id"`
 	Protocol string   `json:"protocol"`
@@ -327,6 +328,18 @@ func decideUsage(b model.SeatUsageBatch, results map[usageKey]usageRoot) model.S
 		part := r.Parts[0]
 		if part.Protocol != r.Protocol || !part.Authoritative || !part.Complete || !part.Settled || part.At < r.Started || part.At > r.Finished || part.Free == nil || part.Forwarded == nil || part.Seq == nil || part.Round == nil || part.AccountID == nil || part.ID != r.ID || *part.Round != 0 {
 			return pending
+		}
+		if r.LegacyNoForward {
+			var snap struct {
+				Automatic bool
+				Version   int
+			}
+			if len(roots) != 1 || b.Wallet.State != model.WalletUnknown || r.Started < model.CancelStartMS || r.Finished > time.Now().UnixMilli()-300000 ||
+				(r.Protocol != "responses" && r.Protocol != "chat" && r.Protocol != "compact") ||
+				!*part.Free || *part.Forwarded || part.Terminal != "not_forwarded" || *part.Seq != 0 || *part.AccountID != 0 || part.Usage != nil || part.Cancel != nil ||
+				common.UnmarshalJsonStr(a.Price, &snap) != nil || !snap.Automatic || snap.Version != 1 {
+				return pending
+			}
 		}
 		if part.Cancel != nil || part.Terminal == "downstream_cancelled_499" {
 			decision.Cancel = cancelDecision(b, r, part, time.Now())
