@@ -81,7 +81,7 @@ func dueSeatUsage(ctx context.Context, userID int, retry bool) ([]SeatUsageBatch
 	if err != nil {
 		return nil, err
 	}
-	q := db.Where("due_at > 0 AND due_at <= ?", time.Now().Unix())
+	q := db.Where("seat_usage_attempts.due_at > 0 AND seat_usage_attempts.due_at <= ?", time.Now().Unix())
 	if userID > 0 {
 		q = db.Where("user_id = ? AND due_at > 0 AND operation_id IN (?)", userID, db.Model(&SeatWalletOperation{}).Select("id").Where("user_id = ? AND state IN ?", userID, []string{WalletDispatching, WalletUnknown, WalletAccepted}))
 	} else if retry {
@@ -93,7 +93,13 @@ func dueSeatUsage(ctx context.Context, userID int, retry bool) ([]SeatUsageBatch
 	// Avoid an extra two round trips per pending transaction on the remote DB.
 	const limit = 100
 	var due []SeatUsageAttempt
-	if err = q.Select("operation_id").Order("due_at ASC,id ASC").Limit(limit).Find(&due).Error; err != nil || len(due) == 0 {
+	// Order before LIMIT on both lanes so old settled proof checks
+	// cannot displace newly due unresolved operations.
+	if userID == 0 {
+		q = q.Joins("JOIN seat_wallet_operations AS wallet ON wallet.id = seat_usage_attempts.operation_id").
+			Order("CASE WHEN wallet.state = 'unknown' THEN 0 WHEN wallet.state IN ('dispatching','accepted','reserved') THEN 1 ELSE 2 END")
+	}
+	if err = q.Select("seat_usage_attempts.operation_id").Order("seat_usage_attempts.due_at ASC,seat_usage_attempts.id ASC").Limit(limit).Find(&due).Error; err != nil || len(due) == 0 {
 		return nil, err
 	}
 	ids := make([]string, 0, len(due))

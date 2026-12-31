@@ -420,6 +420,7 @@ func reconcileUsagePass(ctx context.Context, cfg usageSettings, userID int, retr
 			}
 		}
 		if d.Cancel != nil {
+			current.Cancel = model.CurrentCancelBudget(current.Cancel)
 			if automatic && current.Cancel.Valid() {
 				d.Cancel.Budget = current.Cancel
 			} else {

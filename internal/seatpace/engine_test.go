@@ -163,7 +163,7 @@ func TestPacingObserveCanaryAndExemption(t *testing.T) {
 func TestPacingConfigFailOpen(t *testing.T) {
 	e := New(time.Now)
 	for _, s := range []string{"", `{}`, `{"mode":"enforce"}{}`, `{"mode":"typo"}`, `{"mode":"observe","groups":["*"]}`,
-		`{"mode":"enforce","max_sleep_ms":6001}`, `{"mode":"enforce","max_waiters_per_user":0}`, `{"mode":"enforce","tier1":{"delay_ms_range":[1]}}`,
+		`{"mode":"enforce","max_sleep_ms":15001}`, `{"mode":"enforce","max_waiters_per_user":0}`, `{"mode":"enforce","tier1":{"delay_ms_range":[1]}}`,
 		`{"mode":"observe","tier2":{"delay_ms_range":[4000,3000]}}`, `{"mode":"enforce","exemt_user_ids":[3]}`} {
 		require.NoError(t, e.Configure([]byte(`{"mode":"enforce"}`)))
 		require.Error(t, e.Configure([]byte(s)))

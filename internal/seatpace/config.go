@@ -87,7 +87,7 @@ func compile(data []byte) (*policy, error) {
 	if c.Mode != "observe" && c.Mode != "enforce" && c.Mode != "off" {
 		return nil, errInvalid
 	}
-	if c.IdleSeconds < 1 || c.IdleSeconds > 86400 || c.MaxMS < 1 || c.MaxMS > 6000 ||
+	if c.IdleSeconds < 1 || c.IdleSeconds > 86400 || c.MaxMS < 1 || c.MaxMS > 15000 ||
 		c.MaxWaiters < 1 || c.MaxWaiters > 100 || len(c.Groups) == 0 || len(c.Groups) > 128 {
 		return nil, errInvalid
 	}
@@ -98,7 +98,7 @@ func compile(data []byte) (*policy, error) {
 	}
 	for _, t := range []Tier{c.Tier1, c.Tier2} {
 		if t.Streak < 1 || t.Streak > 10080 || t.Requests < 1 || t.Requests > 100000 || t.Busy < 1 || t.Busy > 10080 ||
-			len(t.Delay) != 2 || t.Delay[0] < 1 || t.Delay[0] > t.Delay[1] || t.Delay[1] > 6000 || t.Gap < 1 || t.Gap > 6000 {
+			len(t.Delay) != 2 || t.Delay[0] < 1 || t.Delay[0] > t.Delay[1] || t.Delay[1] > 15000 || t.Gap < 1 || t.Gap > 15000 {
 			return nil, errInvalid
 		}
 	}
@@ -185,6 +185,8 @@ func (e *Engine) Run(ctx context.Context, path string, report func(string, bool)
 	var last []byte
 	first := true
 	reload := func() {
+		fileMu.Lock()
+		defer fileMu.Unlock()
 		b := load(path)
 		if !first && bytes.Equal(last, b) {
 			return

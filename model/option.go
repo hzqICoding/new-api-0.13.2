@@ -235,6 +235,10 @@ func SyncOptionsContext(ctx context.Context, interval time.Duration) {
 }
 
 func UpdateOption(key string, value string) error {
+	if key == rateGroupsKey || key == rpmKey || key == guardKey {
+		sensitiveOptionMu.Lock()
+		defer sensitiveOptionMu.Unlock()
+	}
 	if isSensitiveOption(key) {
 		return saveSensitiveOption(key, value)
 	}
@@ -518,6 +522,8 @@ func updateOptionMap(key string, value string) (err error) {
 		setting.ModelRequestRateLimitDurationMinutes, _ = strconv.Atoi(value)
 	case "ModelRequestRateLimitSuccessCount":
 		setting.ModelRequestRateLimitSuccessCount, _ = strconv.Atoi(value)
+	case rpmKey:
+		publishRPM(value)
 	case "ModelRequestRateLimitGroup":
 		err = setting.UpdateModelRequestRateLimitGroupByJSONString(value)
 	case "RetryTimes":

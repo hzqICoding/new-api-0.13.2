@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/internal/seatpace"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -24,6 +25,12 @@ var pacingSamples [5]atomic.Uint64
 func StartSeatPacing(ctx context.Context) {
 	path := os.Getenv(seatpace.ConfigEnv)
 	if path == "" {
+		common.OptionMapRWMutex.RLock()
+		saved := common.OptionMap[model.SeatPacingKey]
+		common.OptionMapRWMutex.RUnlock()
+		if saved != "" && relayPacer.Configure([]byte(saved)) != nil {
+			logger.LogWarn(ctx, pacingTag+" event=invalid_saved_policy mode=off")
+		}
 		return
 	}
 	go relayPacer.Run(ctx, path, func(mode string, invalid bool) {

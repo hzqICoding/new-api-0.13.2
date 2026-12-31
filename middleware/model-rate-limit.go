@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/common/limiter"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 
 	"github.com/gin-gonic/gin"
@@ -54,7 +55,7 @@ func checkRedisRateLimit(ctx context.Context, rdb *redis.Client, key string, max
 	// 如果在时间窗口内已达到限制，拒绝请求
 	subTime := nowTime.Sub(oldTime).Seconds()
 	if int64(subTime) < duration {
-		rdb.Expire(ctx, key, time.Duration(setting.ModelRequestRateLimitDurationMinutes)*time.Minute)
+		rdb.Expire(ctx, key, time.Duration(duration)*time.Second)
 		return false, nil
 	}
 
@@ -62,7 +63,7 @@ func checkRedisRateLimit(ctx context.Context, rdb *redis.Client, key string, max
 }
 
 // 记录Redis请求
-func recordRedisRequest(ctx context.Context, rdb *redis.Client, key string, maxCount int) {
+func recordRedisRequest(ctx context.Context, rdb *redis.Client, key string, maxCount int, duration int64) {
 	// 如果maxCount为0，不记录请求
 	if maxCount == 0 {
 		return
@@ -71,7 +72,7 @@ func recordRedisRequest(ctx context.Context, rdb *redis.Client, key string, maxC
 	now := time.Now().Format(timeFormat)
 	rdb.LPush(ctx, key, now)
 	rdb.LTrim(ctx, key, 0, int64(maxCount-1))
-	rdb.Expire(ctx, key, time.Duration(setting.ModelRequestRateLimitDurationMinutes)*time.Minute)
+	rdb.Expire(ctx, key, time.Duration(duration)*time.Second)
 }
 
 // Redis限流处理器
@@ -91,7 +92,7 @@ func redisRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) g
 		}
 		if !allowed {
 			c.Set(relayFailureReasonKey, "rate_limit")
-			abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("您已达到请求数限制：%d分钟内最多请求%d次", setting.ModelRequestRateLimitDurationMinutes, successMaxCount))
+			abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("您已达到请求数限制：%d分钟内最多请求%d次", duration/60, successMaxCount))
 			return
 		}
 
@@ -116,7 +117,7 @@ func redisRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) g
 
 			if !allowed {
 				c.Set(relayFailureReasonKey, "rate_limit")
-				abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("您已达到总请求数限制：%d分钟内最多请求%d次，包括失败次数，请检查您的请求是否正确", setting.ModelRequestRateLimitDurationMinutes, totalMaxCount))
+				abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("您已达到总请求数限制：%d分钟内最多请求%d次，包括失败次数，请检查您的请求是否正确", duration/60, totalMaxCount))
 			}
 		}
 
@@ -125,7 +126,7 @@ func redisRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) g
 
 		// 5. 如果请求成功，记录成功请求
 		if c.Writer.Status() < 400 {
-			recordRedisRequest(ctx, rdb, successKey, successMaxCount)
+			recordRedisRequest(ctx, rdb, successKey, successMaxCount, duration)
 		}
 	}
 }
@@ -135,7 +136,7 @@ var modelRequestLimiter common.InMemoryRateLimiter
 
 // 内存限流处理器
 func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) gin.HandlerFunc {
-	modelRequestLimiter.Init(time.Duration(setting.ModelRequestRateLimitDurationMinutes) * time.Minute)
+	modelRequestLimiter.Init(time.Duration(duration) * time.Second)
 
 	return func(c *gin.Context) {
 		userId := strconv.Itoa(c.GetInt("id"))
@@ -145,7 +146,7 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 		// 1. 检查总请求数限制（当totalMaxCount为0时跳过）
 		if totalMaxCount > 0 && !modelRequestLimiter.Request(totalKey, totalMaxCount, duration) {
 			c.Set(relayFailureReasonKey, "rate_limit")
-			abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("请求过于频繁：%d 分钟内最多 %d 次请求（含失败），请稍后重试", setting.ModelRequestRateLimitDurationMinutes, totalMaxCount), "model_rate_limit")
+			abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("请求过于频繁：%d 分钟内最多 %d 次请求（含失败），请稍后重试", duration/60, totalMaxCount), "model_rate_limit")
 			return
 		}
 
@@ -154,7 +155,7 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 		checkKey := successKey + "_check"
 		if !modelRequestLimiter.Request(checkKey, successMaxCount, duration) {
 			c.Set(relayFailureReasonKey, "rate_limit")
-			abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("请求过于频繁：%d 分钟内最多 %d 次请求（含失败），请稍后重试", setting.ModelRequestRateLimitDurationMinutes, successMaxCount), "model_rate_limit")
+			abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("请求过于频繁：%d 分钟内最多 %d 次请求（含失败），请稍后重试", duration/60, successMaxCount), "model_rate_limit")
 			return
 		}
 
@@ -171,30 +172,32 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 // ModelRequestRateLimit 模型请求限流中间件
 func ModelRequestRateLimit() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		// 在每个请求时检查是否启用限流
-		if !setting.ModelRequestRateLimitEnabled {
-			c.Next()
-			return
-		}
-
-		// 计算限流参数
-		duration := int64(setting.ModelRequestRateLimitDurationMinutes * 60)
-		totalMaxCount := setting.ModelRequestRateLimitCount
-		successMaxCount := setting.ModelRequestRateLimitSuccessCount
-
 		// 获取分组
 		group := common.GetContextKeyString(c, constant.ContextKeyTokenGroup)
 		if group == "" {
 			group = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 		}
 
-		//获取分组的限流配置
-		groupTotalCount, groupSuccessCount, found := setting.GetGroupRateLimit(group)
-		if found {
-			totalMaxCount = groupTotalCount
-			successMaxCount = groupSuccessCount
+		duration := int64(60)
+		totalMaxCount, successMaxCount, managed := model.ManagedRPM(group, c.GetInt("id"))
+		if !managed {
+			common.OptionMapRWMutex.RLock()
+			enabled := setting.ModelRequestRateLimitEnabled
+			duration = int64(setting.ModelRequestRateLimitDurationMinutes * 60)
+			totalMaxCount = setting.ModelRequestRateLimitCount
+			successMaxCount = setting.ModelRequestRateLimitSuccessCount
+			if a, b, ok := setting.GetGroupRateLimit(group); ok {
+				totalMaxCount, successMaxCount = a, b
+			}
+			common.OptionMapRWMutex.RUnlock()
+			if !enabled {
+				c.Next()
+				return
+			}
+		} else if totalMaxCount == 0 {
+			c.Next()
+			return
 		}
-
 		// 根据存储类型选择并执行限流处理器
 		if common.RedisEnabled {
 			redisRateLimitHandler(duration, totalMaxCount, successMaxCount)(c)

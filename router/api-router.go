@@ -193,6 +193,7 @@ func SetApiRouter(router *gin.Engine) {
 		optionRoute.Use(middleware.RootAuth())
 		{
 			optionRoute.GET("/", controller.GetOptions)
+			optionRoute.PUT("/carpool-traffic-policy", controller.CarpoolTrafficPolicy)
 			optionRoute.GET("/carpool-cache-read", controller.CarpoolCacheReadPolicy)
 			optionRoute.PUT("/carpool-cache-read", controller.CarpoolCacheReadPolicy)
 			optionRoute.PUT("/", controller.UpdateOption)
