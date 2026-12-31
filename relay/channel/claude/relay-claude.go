@@ -385,6 +385,24 @@ func RequestOpenAI2ClaudeMessage(c *gin.Context, textRequest dto.GeneralOpenAIRe
 						if err != nil {
 							return nil, fmt.Errorf("get file data failed: %s", err.Error())
 						}
+						if mediaMessage.Type == dto.ContentTypeFile {
+							mimeType = claudeAttachmentType(mediaMessage.GetFile().FileName, mimeType)
+							switch {
+							case strings.HasPrefix(mimeType, "text/"):
+								text, err := claudeAttachmentText(base64Data)
+								if err != nil {
+									return nil, err
+								}
+								if text != "" {
+									claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{Type: "text", Text: &text})
+								}
+								continue
+							case mimeType == "application/pdf", strings.HasPrefix(mimeType, "image/"):
+								// Keep the existing document/image encoder.
+							default:
+								continue
+							}
+						}
 						claudeMediaMessage := dto.ClaudeMediaMessage{
 							Source: &dto.ClaudeMessageSource{
 								Type: "base64",
