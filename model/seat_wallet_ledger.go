@@ -40,6 +40,7 @@ var (
 // The primary key is a user-scoped operation digest, never the client's
 // raw key, token or request. Retain terminal receipts across process restarts.
 type SeatWalletOperation struct {
+	IsolatedAt      int64  `gorm:"not null;default:0" json:"-"`
 	ArchivedPeriod  bool   `gorm:"-" json:"-"`
 	TokenIdentity   string `gorm:"size:64" json:"-"`
 	ClientIP        string `gorm:"-" json:"-"`
@@ -160,6 +161,7 @@ func walletOpen(tx *gorm.DB, userID int, exclusiveOnly bool) (bool, error) {
 			q = q.Where("created_at >= ?", start)
 		}
 	}
+	q = q.Where("isolated_at=0 AND (reserved_quota>0 OR (state<>? AND updated_at>=?))", WalletUnknown, time.Now().Unix()-900)
 	if exclusiveOnly {
 		q = q.Where("is_exclusive = ?", true)
 	}
@@ -208,6 +210,7 @@ func BeginSeatWallet(ctx context.Context, in SeatWalletOperation) error {
 		if !in.Exclusive && (user.Quota <= int(common.QuotaPerUnit/2) || user.Quota-in.ReservedQuota < int(common.QuotaPerUnit/10)) {
 			return ErrWalletBusy
 		}
+		in.IsolatedAt, in.ArchivedPeriod = 0, false
 		in.State = WalletReserved
 		in.ActualQuota, in.LogID, in.Version = 0, 0, 0
 		in.TaskRef, in.Adjustment, in.AdjustedQuota, in.AdjustmentLogID = "", "", 0, 0
@@ -224,21 +227,22 @@ func BeginSeatWallet(ctx context.Context, in SeatWalletOperation) error {
 }
 
 func postSeatWallet(tx *gorm.DB, op *SeatWalletOperation, user *User, delta int, authorize bool) error {
+	op.ArchivedPeriod = op.IsolatedAt > 0
 	if op.Version > 0 && cycleLedgerEnabled() {
 		floor, err := cycleFloor(tx, user.Id)
 		if err != nil {
 			return err
 		}
-		op.ArchivedPeriod = op.CreatedAt < floor
+		op.ArchivedPeriod = op.ArchivedPeriod || op.CreatedAt < floor
 		// Never extend credit on an old open request after its period has ended.
 		if op.ArchivedPeriod && authorize && delta > 0 {
 			return ErrWalletFunds
 		}
 	}
-	if user.Group != op.SeatGroup {
+	if authorize && (user.Group != op.SeatGroup || op.ArchivedPeriod) {
 		return ErrWalletConflict
 	}
-	token, err := walletToken(tx, op, authorize)
+	token, err := settlementToken(tx, op, user, authorize)
 	if err != nil {
 		return err
 	}
@@ -400,7 +404,7 @@ func markSeatWallet(ctx context.Context, id, stage string, channelID int, ip str
 		}
 		switch stage {
 		case WalletDispatching:
-			if op.State != WalletReserved || channelID <= 0 || user.Group != op.SeatGroup {
+			if op.IsolatedAt > 0 || op.State != WalletReserved || channelID <= 0 || user.Group != op.SeatGroup {
 				return ErrWalletConflict
 			}
 			token, err := walletToken(tx, op, true)

@@ -314,6 +314,9 @@ func (token *Token) SelectUpdate() (err error) {
 }
 
 func (token *Token) Delete() (err error) {
+	if IsCarpoolSeatGroup(token.Group) && HasSeatWalletLedger(DB) {
+		return token.mutateSeatKey(true)
+	}
 	defer func() {
 		if shouldUpdateRedis(true, err) {
 			gopool.Go(func() {
@@ -445,7 +448,16 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 	}
 
 	tx := DB.Begin()
-
+	if err := AssertWriterLease(tx); err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+	if DurableSeatWalletEnabled() {
+		if _, err := walletUser(tx, userId); err != nil {
+			tx.Rollback()
+			return 0, err
+		}
+	}
 	var tokens []Token
 	if err := tx.Where("user_id = ? AND id IN (?)", userId, ids).Find(&tokens).Error; err != nil {
 		tx.Rollback()
@@ -507,4 +519,41 @@ func InvalidateUserTokensCache(userId int) error {
 		}
 	}
 	return firstErr
+}
+
+// A status-only change must not replay a stale remaining quota while a
+// request is settling. Keep the original row for historical wallet postings.
+func (t *Token) UpdateStatus() error {
+	if !IsCarpoolSeatGroup(t.Group) || !HasSeatWalletLedger(DB) {
+		return t.Update()
+	}
+	return t.mutateSeatKey(false)
+}
+func (t *Token) mutateSeatKey(remove bool) error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := AssertWriterLease(tx); err != nil {
+			return err
+		}
+		user, err := walletUser(tx, t.UserId)
+		if err != nil {
+			return err
+		}
+		if user.Group != t.Group {
+			return ErrAdminResourceConflict
+		}
+		if !remove && t.Status == common.TokenStatusEnabled {
+			if err = checkSeatTokenMutation(tx, user); err != nil {
+				return err
+			}
+		}
+		q := tx.Where("id=? AND user_id=?", t.Id, user.Id)
+		if remove {
+			return q.Delete(&Token{}).Error
+		}
+		return q.Model(&Token{}).UpdateColumn("status", t.Status).Error
+	})
+	if err == nil && common.RedisEnabled {
+		return adminCacheResult(revokeTokenCache(t.Key))
+	}
+	return err
 }

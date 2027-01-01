@@ -54,7 +54,8 @@ type CustomEvent struct {
 	Retry uint
 	Data  interface{}
 
-	Mutex sync.Mutex
+	// Optional shared lock for callers writing headers from multiple events.
+	Mutex *sync.Mutex
 }
 
 func encode(writer io.Writer, event CustomEvent) error {
@@ -76,8 +77,10 @@ func (r CustomEvent) Render(w http.ResponseWriter) error {
 }
 
 func (r CustomEvent) WriteContentType(w http.ResponseWriter) {
-	r.Mutex.Lock()
-	defer r.Mutex.Unlock()
+	if r.Mutex != nil {
+		r.Mutex.Lock()
+		defer r.Mutex.Unlock()
+	}
 	header := w.Header()
 	header["Content-Type"] = contentType
 

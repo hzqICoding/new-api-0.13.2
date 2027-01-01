@@ -41,6 +41,8 @@ type SeatResetIntent struct {
 }
 
 type SeatResetRequest struct {
+	Constraints                                      [][]int64
+	Manual                                           bool
 	CycleStart, WindowSeconds                        int64
 	ActorID, ActorRole, TargetID                     int
 	OperationID, ExpectedGroup, BusinessKey, Binding string
@@ -50,6 +52,7 @@ type SeatResetRequest struct {
 }
 
 type SeatResetResult struct {
+	Started        int64  `json:"started,omitempty"`
 	BoundaryLogID  int64  `json:"boundary_log_id"`
 	OperationID    string `json:"operation_id"`
 	BusinessKey    string `json:"business_key"`
@@ -124,6 +127,9 @@ func (r *SeatResetIntent) receipt(in SeatResetRequest) SeatResetResult {
 	}
 	if r.State == "applied" || out.State == "held" {
 		out.BoundaryLogID = r.BoundaryLogID
+		if r.Instance == manualMarker {
+			out.Started = r.CycleStart
+		}
 		out.BeforeQuota, out.Quota, out.LogID = r.BeforeQuota, r.Quota, r.LogID
 		out.DeltaQuota, out.CeilingQuota = r.DeltaQuota, r.CeilingQuota
 		if r.held() {
@@ -218,8 +224,14 @@ func SeatResetV2(ctx context.Context, action string, in SeatResetRequest) (SeatR
 	switch action {
 	case "receipt":
 		return in.read(ctx)
+	case "manual":
+		if !cycle146Enabled() || common.RedisEnabled || !DurableSeatWalletEnabled() || in.CeilingQuota < 0 || in.WindowSeconds != 0 || in.CycleStart != 0 || len(in.Constraints) != 0 {
+			return SeatResetResult{}, ErrWalletUnavailable
+		}
+		in.Manual = true
+		action = "rollover"
 	case "rollover":
-		if !cycle146Enabled() || common.RedisEnabled || !DurableSeatWalletEnabled() ||
+		if in.Manual || !cycle146Enabled() || common.RedisEnabled || !DurableSeatWalletEnabled() ||
 			in.WindowSeconds <= 0 || in.CycleStart <= 0 || in.CeilingQuota < 0 ||
 			in.ExpiresAt <= in.CycleStart || in.ExpiresAt-in.CycleStart > in.WindowSeconds {
 			return SeatResetResult{}, ErrWalletUnavailable
@@ -344,7 +356,7 @@ func (in SeatResetRequest) commit(ctx context.Context, action string, gate *rese
 				r.State = "released"
 			}
 		} else if r.State == "applied" || r.State == "cancelled" {
-			if r.State == "applied" && action == "rollover" && (r.Instance != cycleMarker || r.CycleStart != in.CycleStart || r.WindowSeconds != in.WindowSeconds || r.CeilingQuota != in.CeilingQuota) {
+			if r.State == "applied" && action == "rollover" && (!in.matchesDirect(r)) {
 				return ErrAdminResourceConflict
 			}
 			if r.State == "applied" && action == "apply" && (in.DeltaQuota != r.DeltaQuota || in.CeilingQuota != r.CeilingQuota || in.ExpectedQuota != r.BeforeQuota || in.LogID != r.LogID) {

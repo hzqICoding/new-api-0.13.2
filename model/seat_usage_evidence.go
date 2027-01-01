@@ -174,6 +174,7 @@ func usageInFlight(op *SeatWalletOperation) bool {
 }
 
 type SeatUsageDecision struct {
+	Archive     string
 	Cancel      *CancelDecision
 	Disposition string
 	Digest      string
@@ -194,8 +195,11 @@ func CommitSeatUsage(ctx context.Context, b SeatUsageBatch, d SeatUsageDecision,
 	}
 	var outcome string
 	err := mutateWallet(ctx, b.Wallet.ID, func(tx *gorm.DB, op *SeatWalletOperation, user *User) error {
-		if op.Version != b.Wallet.Version || op.State != b.Wallet.State || user.Group != op.SeatGroup || usageInFlight(op) {
+		if op.Version != b.Wallet.Version || op.State != b.Wallet.State || usageInFlight(op) {
 			return ErrWalletBusy
+		}
+		if _, err := settlementToken(tx, op, user, false); err != nil {
+			return err
 		}
 		var attempts []SeatUsageAttempt
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("operation_id = ?", op.ID).Order("dispatch_version ASC").Limit(101).Find(&attempts).Error; err != nil {
@@ -212,6 +216,12 @@ func CommitSeatUsage(ctx context.Context, b SeatUsageBatch, d SeatUsageDecision,
 		var dispatches int64
 		if err := tx.Model(&SeatWalletEvent{}).Where("operation_id = ? AND action = ?", op.ID, WalletDispatching).Count(&dispatches).Error; err != nil {
 			return err
+		}
+		if automatic && d.Archive != "" && d.Cancel == nil && d.Disposition == "pending" && len(attempts) == int(dispatches) && archiveDue(op) {
+			if err := archiveLocked(tx, op, user, d.Archive); err != nil {
+				return err
+			}
+			outcome = d.Archive
 		}
 		if d.Cancel != nil {
 			if !automatic || dispatches != 1 || len(attempts) != 1 {
@@ -257,6 +267,11 @@ func CommitSeatUsage(ctx context.Context, b SeatUsageBatch, d SeatUsageDecision,
 				disposition = "ambiguous"
 			}
 		}
+		if outcome != "" {
+			disposition, due = outcome, 0
+		} else if automatic && disposition == "pending" {
+			due = min(due, max(time.Now().Unix()+1, op.CreatedAt+archiveAge()))
+		}
 		res := tx.Model(&SeatUsageAttempt{}).Where("operation_id = ?", op.ID).Updates(map[string]any{
 			"disposition": disposition, "receipt_digest": d.Digest, "due_at": due, "check_count": gorm.Expr("check_count + 1")})
 		if res.Error != nil {
@@ -268,7 +283,11 @@ func CommitSeatUsage(ctx context.Context, b SeatUsageBatch, d SeatUsageDecision,
 		return AssertWriterLease(tx)
 	})
 	if err == nil && outcome != "" {
-		reportCancel(ctx, outcome)
+		if isArchive(outcome) {
+			reportArchive(ctx, outcome)
+		} else {
+			reportCancel(ctx, outcome)
+		}
 	}
 	return err
 }

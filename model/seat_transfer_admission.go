@@ -55,6 +55,9 @@ func beginSeatRelayLocked(userID int) (func(), bool) {
 		defer seatRelayAdmissions.Unlock()
 		state.active--
 		if state.active == 0 {
+			state.lowBalance = false
+		}
+		if state.active == 0 && !state.changing {
 			if g := resetGates[userID]; g != nil {
 				close(g.drained)
 			}
@@ -87,7 +90,7 @@ func beginSeatTransfer(userID int) (func(), error) {
 		state = &seatRelayState{}
 		seatRelayAdmissions.users[userID] = state
 	}
-	if state.active != 0 || state.changing {
+	if state.active != 0 && !DurableSeatWalletEnabled() || state.changing {
 		return nil, ErrAdminResourceConflict
 	}
 	state.changing = true
@@ -95,6 +98,9 @@ func beginSeatTransfer(userID int) (func(), error) {
 		seatRelayAdmissions.Lock()
 		defer seatRelayAdmissions.Unlock()
 		seatRouteRevision.Add(1)
-		delete(seatRelayAdmissions.users, userID)
+		state.changing = false
+		if state.active == 0 {
+			delete(seatRelayAdmissions.users, userID)
+		}
 	}, nil
 }

@@ -50,11 +50,11 @@ func TestReviewWalletAdminMutationInterlock(t *testing.T) {
 				newer.OperationID = "another-reset"
 				_, err = ApplyAdminQuotaReset(newer)
 				require.ErrorIs(t, err, ErrAdminResourceConflict)
-				require.ErrorIs(t, AdminAdjustUserQuota(op.UserID, 1000), ErrAdminResourceConflict)
-				require.ErrorIs(t, AdminAdjustUserQuota(op.UserID, -1000), ErrAdminResourceConflict)
+				require.NoError(t, AdminAdjustUserQuota(op.UserID, 1000))
+				require.NoError(t, AdminAdjustUserQuota(op.UserID, -1000))
 				_, err = OverrideUserQuota(op.UserID, 1200000)
 				require.ErrorIs(t, err, ErrAdminResourceConflict)
-				require.ErrorIs(t, HardDeleteUserById(op.UserID), ErrAdminResourceConflict)
+
 			}
 			if stage == "task_pending" {
 				require.NoError(t, ResolveSeatWallet(ctx, op.ID, "adjust", 0))
@@ -265,7 +265,10 @@ func TestReviewWalletProfileCannotOverwriteActiveBalance(t *testing.T) {
 	require.NoError(t, stale.Update(false))
 	walletAssert(t, 100000, 0, 0)
 	stale.Group = "cptm-alternate"
-	require.ErrorIs(t, stale.Edit(false), ErrAdminResourceConflict)
+	require.NoError(t, stale.Edit(false))
+	require.ErrorIs(t, RefundSeatWallet(t.Context(), op.ID), ErrWalletConflict)
+	stale.Group = walletTestGroup
+	require.NoError(t, stale.Edit(false))
 	require.NoError(t, RefundSeatWallet(t.Context(), op.ID))
 	walletAssert(t, 0, 0, 0)
 }

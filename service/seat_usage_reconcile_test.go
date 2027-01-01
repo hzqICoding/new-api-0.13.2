@@ -273,3 +273,26 @@ func TestSeatUsageTierContract(t *testing.T) {
 		require.Equal(t, tc.allow, evaluateV1(b, r).Disposition == model.WalletSettled, "%q => %q", tc.request, tc.actual)
 	}
 }
+
+func Test144BActualTierAndClassification(t *testing.T) {
+	b, r := usageV1(t)
+	var p frozenUsagePrice
+	require.NoError(t, common.UnmarshalJsonStr(b.Attempts[0].Price, &p))
+	p.ServiceTier = "priority"
+	p.Automatic = true
+	expr := `param("service_tier") == "priority" ? tier("premium", p*10) : tier("standard", p*2)`
+	p.Tier = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ModelName: "original", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), GroupRatio: 2, QuotaPerUnit: 500000, ExprVersion: 1}
+	raw, _ := common.Marshal(p)
+	b.Attempts[0].Price = string(raw)
+	actual := evaluateV1(b, r)
+	require.Equal(t, model.WalletSettled, actual.Disposition)
+	r.Parts[0].Usage.Tier = "priority"
+	higher := evaluateV1(b, r)
+	require.Greater(t, higher.Entry.Quota, actual.Entry.Quota)
+	for code, want := range map[string]string{"usage_schema_extra_key": model.ArchiveMeter, "image_generation_call": model.ArchiveImage, "": model.ArchiveUnsealed} {
+		r.Status = "partial"
+		r.RejectionCode = code
+		r.Parts = nil
+		require.Equal(t, want, archiveClass(b, map[usageKey]usageRoot{r.usageKey: r}))
+	}
+}

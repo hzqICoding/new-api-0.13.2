@@ -25,6 +25,16 @@ func OverrideUserQuota(userID, quota int) (int, error) {
 		if err := guardWalletMutation(tx, &user); err != nil {
 			return err
 		}
+		if quota > 0 {
+			if err := guardWalletPending(tx, &user); err != nil {
+				return err
+			}
+		}
+		if quota == 0 {
+			if err := isolateOpen(tx, &user); err != nil {
+				return err
+			}
+		}
 		oldQuota = user.Quota
 		return tx.Model(&user).Update("quota", quota).Error
 	})

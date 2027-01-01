@@ -95,6 +95,10 @@ func ApplyAdminQuotaReset(in AdminQuotaResetInput) (result AdminQuotaResetResult
 		if ResetV2Selected(user.Id) || user.Status != common.UserStatusEnabled || user.Group != in.ExpectedGroup || in.ExpiresAt <= time.Now().Unix() {
 			return ErrAdminResourceConflict
 		}
+		// Legacy delta resets cannot distinguish temporary headroom. New managed resets use the direct endpoint.
+		if err := guardWalletPending(tx, &user); err != nil {
+			return err
+		}
 		if err := guardWalletMutation(tx, &user); err != nil {
 			return err
 		}

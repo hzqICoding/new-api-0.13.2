@@ -154,11 +154,14 @@ func AdminRevokeToken(target, id int) error {
 func AdminRevokeTokenAs(target, id, actorRole int) error {
 	var token Token
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := AssertWriterLease(tx); err != nil {
+			return err
+		}
 		var user User
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, target).Error; err != nil {
 			return err
 		}
-		if user.Role >= actorRole || user.Status != common.UserStatusEnabled {
+		if user.Role >= actorRole {
 			return ErrAdminResourceConflict
 		}
 		if err := checkSeatTokenMutation(tx, &user); err != nil {
@@ -207,6 +210,9 @@ func AdminCleanupOperation(operation string, actor, actorRole int) error {
 	var op *AdminResourceOperation
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var err error
+		if err := AssertWriterLease(tx); err != nil {
+			return err
+		}
 		op, err = lockAdminOperation(tx, operation, actor)
 		if err != nil {
 			return err
@@ -220,7 +226,7 @@ func AdminCleanupOperation(operation string, actor, actorRole int) error {
 				return ErrAdminResourceConflict
 			}
 			if op.Kind == "user" {
-				if err := guardWalletMutation(tx, &user); err != nil {
+				if err := isolateOpen(tx, &user); err != nil {
 					return err
 				}
 				if err := tx.Unscoped().Model(&user).Updates(map[string]interface{}{"quota": 0, "status": common.UserStatusDisabled}).Error; err != nil {

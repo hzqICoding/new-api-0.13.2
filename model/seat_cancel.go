@@ -166,6 +166,11 @@ func commitCancel(tx *gorm.DB, op *SeatWalletOperation, user *User, a SeatUsageA
 			return "", err
 		}
 		disposition = CancelWaived
+	} else if archiveDue(op) {
+		if err := archiveLocked(tx, op, user, ArchiveCancel); err != nil {
+			return "", err
+		}
+		disposition = ArchiveCancel
 	}
 	res := tx.Model(&SeatUsageAttempt{}).Where("id = ? AND operation_id = ? AND due_at > 0", a.ID, op.ID).Updates(map[string]any{"due_at": 0, "check_count": gorm.Expr("check_count + 1"), "receipt_digest": d.Digest, "disposition": disposition})
 	if res.Error != nil {

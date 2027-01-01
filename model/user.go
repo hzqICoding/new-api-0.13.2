@@ -14,6 +14,7 @@ import (
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const UserNameMaxLength = 20
@@ -506,7 +507,29 @@ func (user *User) Update(updatePassword bool) error {
 	// Status/profile edits must not replay a stale wallet snapshot after
 	// another process has reserved or settled the same user's operation.
 	if IsCarpoolSeatGroup(user.Group) && HasSeatWalletLedger(DB) {
-		updates = updates.Omit("Quota", "UsedQuota", "RequestCount", "Group")
+		err = DB.Transaction(func(tx *gorm.DB) error {
+			if err := AssertWriterLease(tx); err != nil {
+				return err
+			}
+			current, err := walletUser(tx, newUser.Id)
+			if err != nil {
+				return err
+			}
+			if newUser.Status == common.UserStatusDisabled {
+				if err := isolateOpen(tx, current); err != nil {
+					return err
+				}
+			}
+			if err = tx.Model(current).Omit("Quota", "UsedQuota", "RequestCount", "Group").Updates(newUser).Error; err != nil {
+				return err
+			}
+			*user = *current
+			return nil
+		})
+		if err == nil {
+			invalidateWallet(user.Id)
+		}
+		return err
 	}
 	if err = updates.Updates(newUser).Error; err != nil {
 		return err
@@ -605,6 +628,30 @@ func (user *User) Delete() error {
 	if user.Id == 0 {
 		return errors.New("id 为空！")
 	}
+	if HasSeatWalletLedger(DB) {
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			if err := AssertWriterLease(tx); err != nil {
+				return err
+			}
+			row, err := walletUser(tx, user.Id)
+			if err != nil {
+				return err
+			}
+			if err = isolateOpen(tx, row); err != nil {
+				return err
+			}
+			if IsCarpoolSeatGroup(row.Group) {
+				if err = tx.Model(row).Updates(map[string]any{"quota": 0, "status": common.UserStatusDisabled}).Error; err != nil {
+					return err
+				}
+			}
+			return tx.Delete(row).Error
+		})
+		if err == nil {
+			invalidateWallet(user.Id)
+		}
+		return err
+	}
 	if err := DB.Delete(user).Error; err != nil {
 		return err
 	}
@@ -620,7 +667,7 @@ func (user *User) HardDelete() error {
 	if !HasSeatWalletLedger(DB) {
 		return DB.Unscoped().Delete(user).Error
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
 		if err := AssertWriterLease(tx); err != nil {
 			return err
 		}
@@ -631,11 +678,31 @@ func (user *User) HardDelete() error {
 		if err != nil {
 			return err
 		}
-		if err = guardWalletMutation(tx, row); err != nil {
-			return err
+		if IsCarpoolSeatGroup(row.Group) {
+			if err := isolateOpen(tx, row); err != nil {
+				return err
+			}
+			var pending SeatWalletOperation
+			res := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id=? AND isolated_at>0 AND (state NOT IN ? OR (task_ref<>'' AND adjustment=''))", row.Id, []string{WalletSettled, WalletRefunded}).Limit(1).Find(&pending)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected > 0 {
+				if err := tx.Unscoped().Model(row).Updates(map[string]any{"quota": 0, "status": common.UserStatusDisabled}).Error; err != nil {
+					return err
+				}
+				if err := tx.Where("user_id=?", row.Id).Delete(&Token{}).Error; err != nil {
+					return err
+				}
+				return tx.Delete(row).Error
+			}
 		}
 		return tx.Unscoped().Delete(row).Error
 	})
+	if err == nil {
+		invalidateWallet(user.Id)
+	}
+	return err
 }
 
 // ValidateAndFill check password & user status

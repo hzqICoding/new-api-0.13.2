@@ -26,7 +26,12 @@ func parseResetV2(c *gin.Context, action string, in *model.SeatResetRequest) boo
 	}
 	allowed := map[string]any{"operation_id": &in.OperationID, "expected_group": &in.ExpectedGroup, "business_key": &in.BusinessKey, "binding": &in.Binding, "expires_at": &in.ExpiresAt}
 	switch action {
+	case "manual":
+		allowed["ceiling_quota"] = &in.CeilingQuota
 	case "rollover":
+		if _, ok := fields["constraints"]; ok {
+			allowed["constraints"] = &in.Constraints
+		}
 		allowed["window_seconds"] = &in.WindowSeconds
 		allowed["cycle_start"] = &in.CycleStart
 		allowed["ceiling_quota"] = &in.CeilingQuota
@@ -62,7 +67,7 @@ func parseResetV2(c *gin.Context, action string, in *model.SeatResetRequest) boo
 	}
 	return adminOperationPattern.MatchString(in.OperationID) && resetDigest.MatchString(in.BusinessKey) &&
 		resetDigest.MatchString(in.Binding) && in.ExpiresAt > 0 && len(in.ExpectedGroup) <= 64 && model.IsCarpoolSeatGroup(in.ExpectedGroup) && in.CycleStart >= 0 && in.WindowSeconds >= 0 && (in.WindowSeconds == 0 || in.CycleStart > 0) &&
-		(action != "rollover" || in.CycleStart > 0 && in.WindowSeconds > 0 && in.CeilingQuota >= 0) &&
+		(action != "manual" || in.CeilingQuota >= 0) && (action != "rollover" || in.CycleStart > 0 && in.WindowSeconds > 0 && in.CeilingQuota >= 0) &&
 		(action != "release" && action != "apply" || adminOperationPattern.MatchString(in.LeaseID)) &&
 		(action != "apply" || resetDigest.MatchString(in.ExecutionToken) && in.CeilingQuota >= 0 && in.LogID >= 0)
 }
@@ -94,4 +99,26 @@ func AdminSeatResetV2(c *gin.Context) {
 		return
 	}
 	adminResourceResult(c, result)
+}
+
+func AdminSeatCredit(c *gin.Context) {
+	if !c.GetBool("use_access_token") || len(c.Request.Header.Values("Authorization")) != 1 {
+		adminResourceError(c, 403, "service_auth_required")
+		return
+	}
+	var req struct {
+		ID    string `json:"operation_id"`
+		Group string `json:"expected_group"`
+		Delta int64  `json:"delta_quota"`
+	}
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 || c.ShouldBindJSON(&req) != nil || !adminOperationPattern.MatchString(req.ID) || req.Delta <= 0 || !model.IsCarpoolSeatGroup(req.Group) {
+		adminResourceError(c, 400, "invalid_request")
+		return
+	}
+	if err = model.CreditSeat(c.Request.Context(), id, c.GetInt("id"), c.GetInt("role"), req.ID, req.Group, req.Delta); err != nil {
+		adminResourceError(c, 409, "credit_failed")
+		return
+	}
+	c.JSON(200, gin.H{"success": true, "data": gin.H{"applied": true}})
 }

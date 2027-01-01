@@ -124,6 +124,9 @@ func AdminSeatTransfer(userID, actorID, actorRole int, in SeatTransferInput) (Se
 	result := SeatTransferResult{Tokens: []SeatTransferTokenPair{}}
 	// The SQL statements include token keys. Suppress SQL text on errors.
 	err = DB.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
+		if err := AssertWriterLease(tx); err != nil {
+			return err
+		}
 		var user User
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, userID).Error; err != nil {
 			return err
@@ -337,6 +340,11 @@ func completeSeatTransfer(tx *gorm.DB, user *User, op SeatTransferOperation, pai
 	}
 	if !commit {
 		return nil
+	}
+	if ceiling == 0 {
+		if err := isolateOpen(tx, user); err != nil {
+			return err
+		}
 	}
 	return tx.Model(user).Updates(map[string]any{"group": op.TargetGroup, "quota": min(user.Quota, ceiling)}).Error
 }

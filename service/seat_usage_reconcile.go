@@ -241,7 +241,8 @@ func priceUsage(a model.SeatUsageAttempt, u *c2Usage) (model.Log, bool) {
 		requested = "default"
 	}
 	actual := strings.ToLower(strings.TrimSpace(u.Tier))
-	if actual == "auto" || usageTierClass(actual) == "" || usageTierClass(actual) != usageTierClass(requested) {
+	downgrade := usageTierClass(requested) == "priority" && usageTierClass(actual) == "default"
+	if actual == "auto" || usageTierClass(actual) == "" || !downgrade && usageTierClass(actual) != usageTierClass(requested) {
 		return log, false
 	}
 	group := snap.Price.GroupRatioInfo
@@ -265,6 +266,9 @@ func priceUsage(a model.SeatUsageAttempt, u *c2Usage) (model.Log, bool) {
 		incoming := map[string]string{}
 		if snap.ServiceTier != "" {
 			incoming["service_tier"] = snap.ServiceTier
+			if downgrade {
+				incoming["service_tier"] = actual
+			}
 		}
 		body, _ := common.Marshal(incoming)
 		usage := &dto.Usage{PromptTokens: int(*u.Input), CompletionTokens: int(*u.Output)}
@@ -348,7 +352,7 @@ func decideUsage(b model.SeatUsageBatch, results map[usageKey]usageRoot) model.S
 			}
 			return decision
 		}
-		if *part.Free && !*part.Forwarded && part.Terminal == "not_forwarded" && *part.Seq == 0 && part.Usage == nil {
+		if *part.Free && !*part.Forwarded && part.Terminal == "not_forwarded" && *part.Seq == 0 && *part.AccountID == 0 && part.Usage == nil {
 			continue
 		}
 		if *part.Free || !*part.Forwarded || part.Terminal != "completed" || *part.Seq != 1 || *part.AccountID <= 0 || !usageModelMatches(a, part) || (part.Protocol != "chat" && part.Protocol != "responses" && part.Protocol != "compact") || decision.Disposition == model.WalletSettled {
@@ -374,7 +378,14 @@ func ReconcileSeatUsage(ctx context.Context, userID int) error {
 	if userID > 0 || ctx.Err() != nil {
 		return first
 	}
-	return errors.Join(first, reconcileUsagePass(ctx, cfg, 0, true))
+	retry := reconcileUsagePass(ctx, cfg, 0, true)
+	var orphan error
+	if cfg.Mode == "automatic" {
+		if current, ok := checkUsageSettings(); ok && current.Mode == "automatic" && current.Token == cfg.Token {
+			orphan = model.ArchiveSeatOrphans(ctx, current.Users, current.Channels)
+		}
+	}
+	return errors.Join(first, retry, orphan)
 }
 func reconcileUsagePass(ctx context.Context, cfg usageSettings, userID int, retry bool) error {
 	var batch []model.SeatUsageBatch
@@ -397,10 +408,13 @@ func reconcileUsagePass(ctx context.Context, cfg usageSettings, userID int, retr
 			return ctx.Err()
 		}
 		d := decideUsage(b, response)
+		if d.Disposition == "pending" {
+			d.Archive = archiveClass(b, response)
+		}
 		// Only the owner with the original binding and reviewed channel may act.
 		// Normal settlements and shadow comparisons cannot move funds.
 		// Bypass the TTL only for an actionable open order.
-		canPost := cfg.Mode == "automatic" && (d.Disposition == model.WalletSettled || d.Disposition == model.WalletRefunded) &&
+		canPost := cfg.Mode == "automatic" && (d.Disposition == model.WalletSettled || d.Disposition == model.WalletRefunded || d.Archive != "") &&
 			(b.Wallet.State == model.WalletUnknown || b.Wallet.State == model.WalletDispatching || b.Wallet.State == model.WalletAccepted)
 		current, ok := cfg, true
 		if canPost {
@@ -460,4 +474,40 @@ func StartSeatUsage(ctx context.Context) <-chan struct{} {
 		}
 	}()
 	return done
+}
+
+// Only classify a successful evidence query for the exact frozen attempts.
+// A transport failure, identity conflict or unverified 499 is never a waiver.
+func archiveClass(b model.SeatUsageBatch, results map[usageKey]usageRoot) string {
+	reason := model.ArchiveUnsealed
+	for _, a := range b.Attempts {
+		r, ok := results[keyOf(a)]
+		if !ok || r.usageKey != keyOf(a) || r.Status == "conflict" || r.ID != "" && a.C2RequestID != "" && r.ID != a.C2RequestID {
+			return ""
+		}
+		switch r.Status {
+		case "pending", "missing", "partial", "complete", "not_found":
+		default:
+			return ""
+		}
+		var snap frozenUsagePrice
+		if common.UnmarshalJsonStr(a.Price, &snap) != nil || snap.Version != 1 || !snap.Automatic {
+			return ""
+		}
+		if snap.ExtraMeters || snap.ExtraMeterReason != "" || r.RejectionCode == "usage_schema_extra_key" {
+			reason = model.ArchiveMeter
+		}
+		if r.RejectionCode == "image_generation_call" || snap.ImageDeclared {
+			reason = model.ArchiveImage
+		}
+		for _, p := range r.Parts {
+			if p.Cancel != nil || p.Terminal == "downstream_cancelled_499" {
+				return ""
+			}
+			if p.Usage != nil && reason == model.ArchiveUnsealed {
+				reason = model.ArchiveTier
+			}
+		}
+	}
+	return reason
 }

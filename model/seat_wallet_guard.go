@@ -26,7 +26,7 @@ func guardWalletMutation(tx *gorm.DB, user *User) error {
 	if resetBlocksMutation(user.Id, false) {
 		return ErrAdminResourceConflict
 	}
-	return guardWalletPending(tx, user)
+	return nil
 }
 
 func guardWalletPending(tx *gorm.DB, user *User) error {
@@ -35,7 +35,7 @@ func guardWalletPending(tx *gorm.DB, user *User) error {
 	}
 	var pending SeatWalletOperation
 	result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").
-		Where("user_id = ? AND (state NOT IN ? OR (task_ref <> ? AND adjustment = ?))",
+		Where("user_id = ? AND isolated_at = 0 AND (state NOT IN ? OR (task_ref <> ? AND adjustment = ?))",
 			user.Id, []string{WalletSettled, WalletRefunded}, "", "").Limit(1).Find(&pending)
 	if result.Error != nil {
 		return result.Error
@@ -59,10 +59,7 @@ func AdminAdjustUserQuota(userID, delta int) error {
 		}
 		return DecreaseUserQuota(userID, -delta, true)
 	}
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		if err := AssertWriterLease(tx); err != nil {
-			return err
-		}
+	err := walletTx(context.Background(), func(tx *gorm.DB) error {
 		user, err := walletUser(tx, userID)
 		if err != nil {
 			return err
@@ -74,7 +71,12 @@ func AdminAdjustUserQuota(userID, delta int) error {
 		if !ok {
 			return ErrAdminResourceConflict
 		}
-		return tx.Model(user).UpdateColumn("quota", next).Error
+		if next == 0 && delta < 0 {
+			if err := isolateOpen(tx, user); err != nil {
+				return err
+			}
+		}
+		return tx.Model(user).UpdateColumn("quota", gorm.Expr("quota + ?", delta)).Error
 	})
 	if err == nil && common.RedisEnabled {
 		return adminCacheResult(InvalidateUserCache(userID))

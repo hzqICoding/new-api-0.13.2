@@ -66,6 +66,9 @@ func postWalletFinal(tx *gorm.DB, op *SeatWalletOperation, user *User, state str
 		entry.CreatedAt = time.Now().Unix()
 		if cycleLedgerEnabled() && op.CreatedAt > 0 {
 			entry.CreatedAt = op.CreatedAt
+			if op.IsolatedAt > 0 && entry.CreatedAt >= op.IsolatedAt {
+				entry.CreatedAt = op.IsolatedAt - 1
+			}
 		}
 		if err := writeWalletLog(tx, user, &entry); err != nil {
 			return err
