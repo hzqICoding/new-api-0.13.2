@@ -12,6 +12,7 @@ type Ticket struct {
 	threshold       int64
 	input, copies   int64
 	closed, headers bool
+	compact         bool
 	live            charge
 	shadow          [2]simulation
 }
@@ -23,10 +24,11 @@ type update struct {
 
 // A promotion covers the full body and every live copy. Once large, keep
 // the user and class through stream end, even if a later buffer is smaller.
-func (u update) next(old charge, threshold int64) charge {
+func (u update) next(old charge, threshold int64, candidate bool) charge {
 	large := old.large || u.size > threshold
 	return charge{bytes: u.input + u.copies, large: large, xl: old.xl || u.size > 32*MiB,
-		user: large && !u.closed, parsing: large && !u.headers && !u.closed}
+		user: large && !u.closed, parsing: large && !u.headers && !u.closed,
+		compact: u.input+u.copies > 0 && (old.compact || candidate && u.input > RegularBodyLimit)}
 }
 
 func (t *Ticket) state() update {
@@ -38,10 +40,10 @@ func (t *Ticket) change(u update) error {
 	s := t.s
 	now := time.Now()
 	s.pressure.expire(now)
-	next := u.next(t.live, t.threshold)
-	if t.mode == Enforce {
+	next := u.next(t.live, t.threshold, t.compact)
+	if t.mode == Enforce || next.compact {
 		err := s.live.check(t.user, t.live, next, s.pressure.Slots)
-		if u.size > largeBudget {
+		if u.size > t.BodyLimit() {
 			err = ErrTooLarge
 		}
 		if err != nil {
@@ -70,13 +72,13 @@ func (t *Ticket) change(u update) error {
 					b.Cancelled++
 					p.failed = true
 				} else {
-					p.desired = u.next(p.desired, threshold(i))
+					p.desired = u.next(p.desired, threshold(i), t.compact)
 				}
 				continue
 			}
-			want := u.next(p.current, threshold(i))
+			want := u.next(p.current, threshold(i), t.compact)
 			err := b.check(t.user, p.current, want, s.pressure.Slots)
-			if u.size > largeBudget {
+			if u.size > t.BodyLimit() {
 				err = ErrTooLarge
 			}
 			if err != nil {
@@ -89,6 +91,17 @@ func (t *Ticket) change(u update) error {
 		}
 	}
 	return nil
+}
+
+func bodyLimit(compact bool) int64 {
+	if compact {
+		return CompactBodyLimit
+	}
+	return RegularBodyLimit
+}
+
+func (t *Ticket) BodyLimit() int64 {
+	return bodyLimit(t != nil && t.compact)
 }
 
 func (t *Ticket) Resize(n int64) error {

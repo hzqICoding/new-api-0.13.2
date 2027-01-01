@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/internal/admission"
+	"github.com/QuantumNous/new-api/internal/compaction"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -312,7 +313,7 @@ func (l *carpoolLimiter) jointRelayAdmission(c *gin.Context, scheduler *admissio
 		var ticket *admission.Ticket
 		var err error
 		if scheduler != nil {
-			ticket, err = scheduler.Acquire(ctx, userID, declared, deadline)
+			ticket, err = scheduler.AcquireForBody(ctx, userID, declared, deadline, compaction.Candidate(c.Request.Method, c.FullPath()))
 		}
 		if err != nil {
 			if ticket != nil {

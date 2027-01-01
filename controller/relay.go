@@ -51,7 +51,7 @@ func relayBudgetFailure(c *gin.Context, err error) *types.NewAPIError {
 		c.Header("Retry-After", "2")
 		message = "请求处理繁忙，请稍后重试"
 	} else if status == http.StatusRequestEntityTooLarge {
-		message = "请求体过大，请减小后重试"
+		message = "请求体积超过上限"
 	}
 	return types.NewErrorWithStatusCode(errors.New(message), types.ErrorCodeReadRequestBodyFailed, status, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 }
@@ -113,6 +113,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
+			if newAPIError.StatusCode == http.StatusRequestEntityTooLarge && newAPIError.GetErrorCode() == types.ErrorCodeReadRequestBodyFailed && admission.FromContext(c.Request.Context()) != nil {
+				limit := admission.FromContext(c.Request.Context()).BodyLimit()
+				if limit == admission.RegularBodyLimit {
+					limit = common.RegularRelayBodyLimit()
+				}
+				common.RejectRelayRequestSize(c, limit, limit == admission.CompactBodyLimit)
+				return
+			}
 			// Policy failures already emitted a structured event. Never repeat a
 			// diagnostic (or an accidental underlying error) in logs or responses.
 			switch newAPIError.GetErrorCode() {
