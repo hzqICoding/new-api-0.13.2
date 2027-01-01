@@ -94,3 +94,31 @@ func TestSeatCreditDelayedAfterSameEndManual(t *testing.T) {
 	require.True(t, r.Applied)
 	balance146(t, in.CeilingQuota+200)
 }
+
+func TestScope4StaleRestoreMustIncludeAppliedCredit(t *testing.T) {
+	in, _ := resetFixture(t)
+	setup146(t, in)
+	ctx := t.Context()
+	g, e := SeatCreditGeneration(ctx, 701)
+	require.NoError(t, e)
+	op := SeatCreditInput{OperationID: strings.Repeat("7", 32), Generation: g, ExpectedGroup: walletTestGroup, DeltaQuota: 100000, WindowSeconds: 604800, WindowQuota: 100000, ValidUntil: time.Now().Unix() + 3600}
+	r, e := ApplySeatCredit(ctx, 701, 123, common.RoleAdminUser, op, false)
+	require.NoError(t, e)
+	require.True(t, r.Applied)
+	_, e = OverrideUserQuota(701, 0)
+	require.NoError(t, e)
+	ok, e := RebaseSeatQuota(ctx, 701, 123, common.RoleAdminUser, walletTestGroup, 0, 0, 1000000, []int64{604800, time.Now().Unix() - 120, 1000000, 0})
+	require.NoError(t, e)
+	require.False(t, ok)
+	balance146(t, 0)
+	r, e = ApplySeatCredit(ctx, 701, 123, common.RoleAdminUser, op, true)
+	require.NoError(t, e)
+	require.True(t, r.Applied)
+	mark, e := LatestSeatCredit(ctx, 701)
+	require.NoError(t, e)
+	require.Equal(t, op.OperationID, mark)
+	ok, e = RebaseSeatSnapshot(ctx, 701, 123, common.RoleAdminUser, walletTestGroup, 0, 0, 1100000, mark, []int64{604800, time.Now().Unix() - 120, 1100000, 0})
+	require.NoError(t, e)
+	require.True(t, ok)
+	balance146(t, 1100000)
+}

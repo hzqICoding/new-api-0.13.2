@@ -256,3 +256,23 @@ func Test144BManualResetsClearRetainedWindow(t *testing.T) {
 	require.NoError(t, RefundSeatWallet(t.Context(), sameSecond.ID))
 	balance146(t, in.CeilingQuota)
 }
+
+func TestScope4DelayedOfficialAfterManual(t *testing.T) {
+	in, _ := resetFixture(t)
+	in = setup146(t, in)
+	manual := in
+	manual.CycleStart, manual.WindowSeconds = 0, 0
+	grant := do139(t, manual, "manual", "applied")
+	require.NoError(t, AdminAdjustUserQuota(701, -700))
+	in.OperationID = strings.Repeat("9", 32)
+	in.BusinessKey = strings.Repeat("8", 64)
+	in.ExpiresAt = in.CycleStart + in.WindowSeconds
+	for _, action := range []string{"rollover", "receipt", "rollover", "cancel"} {
+		r := do139(t, in, action, "cancelled")
+		require.Equal(t, grant.Quota-700, r.CurrentQuota)
+	}
+	balance146(t, grant.Quota-700)
+	var grants int64
+	require.NoError(t, DB.Model(&SeatResetIntent{}).Where("state=?", "applied").Count(&grants).Error)
+	require.EqualValues(t, 1, grants)
+}

@@ -68,5 +68,16 @@ func AdminUserUsageWatermark(c *gin.Context) {
 		adminResourceDBError(c, err)
 		return
 	}
-	adminResourceResult(c, gin.H{"log_id": id, "quota": user.Quota})
+	out := gin.H{"log_id": id, "quota": user.Quota}
+	if model.IsCarpoolSeatGroup(user.Group) && c.GetBool("use_access_token") && model.ResetV2Actor(c.GetInt("id")) {
+		credit, e := model.LatestSeatCredit(c.Request.Context(), user.Id)
+		if e != nil {
+			adminResourceDBError(c, e)
+			return
+		}
+		if credit != "" {
+			out["credit_id"] = credit
+		}
+	}
+	adminResourceResult(c, out)
 }

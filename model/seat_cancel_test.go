@@ -188,3 +188,60 @@ func TestCancel499LegacyReviewIsNotForgiven(t *testing.T) {
 	require.Equal(t, CancelAwaitUsage, follow.Disposition)
 	require.Positive(t, follow.DueAt)
 }
+
+func TestScope4AbandonedCancelProof(t *testing.T) {
+	for _, state := range []string{WalletAccepted, WalletDispatching} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			b, d := cancellation(t, 68)
+			setAge := func(sec int64) {
+				stamp := time.Now().Unix() - sec
+				require.NoError(t, DB.Model(&SeatWalletOperation{}).Where("id=?", b.Wallet.ID).UpdateColumns(map[string]any{"state": state, "created_at": stamp, "updated_at": stamp}).Error)
+				require.NoError(t, DB.Where("id=?", b.Wallet.ID).Take(&b.Wallet).Error)
+			}
+			setAge(60)
+			require.Error(t, CommitSeatUsage(ctx, b, d, true))
+			setAge(7200)
+			release := BeginSeatRelay(701)
+			require.NotNil(t, release)
+			require.Error(t, CommitSeatUsage(ctx, b, d, true))
+			walletAssert(t, 100000, 0, 0)
+			release()
+			require.NoError(t, CommitSeatUsage(ctx, b, d, true))
+			require.Error(t, CommitSeatUsage(ctx, b, d, true))
+			walletAssert(t, 0, 0, 0)
+			pending, err := DueSeatUsage(ctx, 701)
+			require.NoError(t, err)
+			require.Len(t, pending, 1)
+			require.Equal(t, WalletUnknown, pending[0].Wallet.State)
+			require.Equal(t, CancelAwaitUsage, pending[0].Attempts[0].Disposition)
+			require.NoError(t, CommitSeatUsage(ctx, pending[0], decisionFixture(), true))
+			walletAssert(t, 1234, 1234, 1)
+		})
+	}
+}
+
+func TestScope4LowWalletDoesNotReleaseFundsByAge(t *testing.T) {
+	ctx := t.Context()
+	in, op := resetFixture(t)
+	setup146(t, in)
+	op.ReservedQuota = 5000
+	aged := time.Now().Unix() - 7200
+	old := op146(t, op, 61, aged, WalletAccepted)
+	require.NoError(t, DB.Model(&SeatWalletOperation{}).Where("id=?", old.ID).UpdateColumn("updated_at", aged).Error)
+	require.NoError(t, DB.Model(&User{}).Where("id=701").UpdateColumn("quota", 225000).Error)
+	op.ReservedQuota = 0
+	op.Exclusive = true
+	live := BeginSeatRelay(701)
+	require.ErrorIs(t, BeginSeatWallet(ctx, op), ErrWalletBusy)
+	live()
+	enter := BeginSeatRelay(701)
+	defer enter()
+	require.True(t, TryExclusiveSeatRelay(701))
+	require.NoError(t, BeginSeatWallet(ctx, op))
+	balance146(t, 225000)
+	var before SeatWalletOperation
+	require.NoError(t, DB.Take(&before, "id=?", old.ID).Error)
+	require.Equal(t, 5000, before.ReservedQuota)
+	require.Nil(t, BeginSeatRelay(701))
+}

@@ -84,3 +84,28 @@ func TestCancel499WithAuthoritativeCompletion(t *testing.T) {
 	r.Parts[0].Usage.Source = "estimated"
 	require.Equal(t, "pending", evaluateV1(b, r).Disposition)
 }
+
+func TestScope4OldAcceptedCancellation(t *testing.T) {
+	for _, state := range []string{model.WalletAccepted, model.WalletDispatching, model.WalletUnknown} {
+		b, r := usageV1(t)
+		b.Wallet.State = state
+		b.Wallet.CreatedAt = time.Now().Add(-2 * time.Hour).Unix()
+		b.Wallet.ReservedQuota = 5000
+		r.Started = b.Wallet.CreatedAt * 1000
+		r.Finished = r.Started + 3000
+		p := &r.Parts[0]
+		p.At = r.Finished
+		p.Terminal = "downstream_cancelled_499"
+		p.Usage = nil
+		p.Cancel = &cancelProof{Status: 499, Source: "stream_499_v1", Output: new(int64), Reasoning: new(int64), Media: new(bool), Extras: new(bool)}
+		raw, _ := common.Marshal(frozenUsagePrice{Version: 1, Automatic: true})
+		b.Attempts[0].Price = string(raw)
+		result := map[usageKey]usageRoot{keyOf(b.Attempts[0]): r}
+		d := decideUsage(b, result)
+		archive := archiveClass(b, result)
+		t.Logf("state=%s decision=%s has_cancel=%t archive=%q", state, d.Disposition, d.Cancel != nil, archive)
+		if d.Cancel == nil && archive == "" {
+			t.Error("no hold release path")
+		}
+	}
+}

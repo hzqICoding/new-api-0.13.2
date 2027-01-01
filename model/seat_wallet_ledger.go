@@ -162,7 +162,29 @@ func walletOpen(tx *gorm.DB, userID int, exclusiveOnly bool) (bool, error) {
 			q = q.Where("created_at >= ?", start)
 		}
 	}
-	q = q.Where("isolated_at=0 AND (reserved_quota>0 OR (state<>? AND updated_at>=?))", WalletUnknown, time.Now().Unix()-900)
+	// Reservations have already reduced users.quota. A stale operation
+	// must not reserve the remaining balance too. Never refund by age.
+	// The single writer's low-balance lease proves the only active handler
+	// is the incoming request. Keep the guard for genuine sibling streams.
+	cutoff := time.Now().Unix() - 900
+	q = q.Where("isolated_at=0")
+	seatRelayAdmissions.Lock()
+	live := seatRelayAdmissions.users[userID]
+	otherLive := live != nil && live.active > 0
+	if otherLive {
+		if exclusiveOnly {
+			// A live exclusive request holds this bit for its entire lifetime.
+			otherLive = live.lowBalance
+		} else if live.active == 1 && live.lowBalance {
+			otherLive = false
+		}
+	}
+	seatRelayAdmissions.Unlock()
+	if otherLive {
+		q = q.Where("reserved_quota>0 OR state<>?", WalletUnknown)
+	} else {
+		q = q.Where("updated_at>=? AND (reserved_quota>0 OR state<>?)", cutoff, WalletUnknown)
+	}
 	if exclusiveOnly {
 		q = q.Where("is_exclusive = ?", true)
 	}

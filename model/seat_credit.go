@@ -147,6 +147,18 @@ func ApplySeatCredit(ctx context.Context, id, actor, role int, in SeatCreditInpu
 			}
 			changed = true
 		}
+		// Save this after computing the new minimum, under the same user lock.
+		// An already-applied replay above never rewinds this marker.
+		if in.ValidUntil > 0 {
+			current, e := loadCycleWindows(tx, id)
+			if e != nil {
+				return e
+			}
+			current.LastCreditID = in.OperationID
+			if e = current.save(tx, id); e != nil {
+				return e
+			}
+		}
 		op.Applied = true
 		result.Applied = true
 		return tx.Save(op).Error

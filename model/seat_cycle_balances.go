@@ -21,10 +21,12 @@ type cycleWindow struct {
 }
 
 type cycleWindows struct {
-	Generation string `json:",omitempty"`
-	Windows    []cycleWindow
-	LastRolled map[int64]int64
-	Group      string
+	// Immutable receipt most recently credited. Survives suspension and rebase.
+	LastCreditID string `json:",omitempty"`
+	Generation   string `json:",omitempty"`
+	Windows      []cycleWindow
+	LastRolled   map[int64]int64
+	Group        string
 }
 
 func loadCycleWindows(tx *gorm.DB, id int) (cycleWindows, error) {

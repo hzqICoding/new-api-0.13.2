@@ -114,6 +114,7 @@ func AdminSeatRebase(c *gin.Context) {
 		Expected *int64    `json:"expected_quota"`
 		Through  *int64    `json:"through_log_id"`
 		Ceiling  *int64    `json:"ceiling_quota"`
+		CreditID string    `json:"credit_id"`
 		Windows  [][]int64 `json:"windows"`
 	}
 	id, err := strconv.Atoi(c.Param("id"))
@@ -121,7 +122,7 @@ func AdminSeatRebase(c *gin.Context) {
 		adminResourceError(c, 400, "invalid_request")
 		return
 	}
-	ok, err := model.RebaseSeatQuota(c.Request.Context(), id, c.GetInt("id"), c.GetInt("role"), req.Group, *req.Through, *req.Expected, *req.Ceiling, req.Windows...)
+	ok, err := model.RebaseSeatSnapshot(c.Request.Context(), id, c.GetInt("id"), c.GetInt("role"), req.Group, *req.Through, *req.Expected, *req.Ceiling, req.CreditID, req.Windows...)
 	if err != nil {
 		adminResourceError(c, 409, "rebase_unavailable")
 		return

@@ -118,6 +118,19 @@ func cancelOutcome(tx *gorm.DB, uid int, now int64, c *CancelDecision) (string, 
 	return CancelAwaitUsage, nil
 }
 
+// A sealed downstream cancellation can outlive the handler or the
+// process. Age alone is never sufficient evidence for a balance change.
+func CanReviewCancellation(op *SeatWalletOperation, now time.Time) bool {
+	switch op.State {
+	case WalletUnknown:
+		return true
+	case WalletDispatching, WalletAccepted:
+		last := max(op.CreatedAt, op.UpdatedAt)
+		return last > 0 && last <= now.Unix()-900 && !seatActive(op.UserID)
+	}
+	return false
+}
+
 func commitCancel(tx *gorm.DB, op *SeatWalletOperation, user *User, a SeatUsageAttempt, d SeatUsageDecision) (string, error) {
 	c := d.Cancel
 	var frozen struct {
@@ -132,7 +145,7 @@ func commitCancel(tx *gorm.DB, op *SeatWalletOperation, user *User, a SeatUsageA
 		c.Output < 0 || c.Reasoning < 0 || c.Output > 1<<40 || c.Reasoning > 1<<40 ||
 		c.StartedMS < CancelStartMS || c.FinishedMS < c.StartedMS || now.UnixMilli()-c.FinishedMS < 300000 ||
 		common.UnmarshalJsonStr(a.Price, &frozen) != nil || !frozen.Automatic || frozen.Version != 1 || frozen.ExtraMeters || frozen.ExtraMeterReason != "" ||
-		op.State != WalletUnknown || op.TaskRef != "" || op.Adjustment != "" || op.AdjustmentLogID != 0 || op.AdjustedQuota != 0 || op.LogID != 0 || op.ActualQuota != 0 || op.ReservedQuota < 0 || op.ChannelID != a.ChannelID ||
+		!CanReviewCancellation(op, now) || op.TaskRef != "" || op.Adjustment != "" || op.AdjustmentLogID != 0 || op.AdjustedQuota != 0 || op.LogID != 0 || op.ActualQuota != 0 || op.ReservedQuota < 0 || op.ChannelID != a.ChannelID ||
 		op.RequestID == "" || a.DueAt <= 0 || d.Entry.Quota != 0 || d.Disposition != CancelAwaitUsage {
 		return "", ErrWalletConflict
 	}
@@ -163,6 +176,10 @@ func commitCancel(tx *gorm.DB, op *SeatWalletOperation, user *User, a SeatUsageA
 	if err := tx.Create(&receipt).Error; err != nil {
 		return "", err
 	}
+	// The exact operation, dispatch count, evidence and version have
+	// been checked under lock. Persist the state transition and release in
+	// the same transaction without inventing a successful settlement.
+	op.State = WalletUnknown
 	if err := releaseCancelHold(tx, op, user); err != nil {
 		return "", err
 	}

@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -14,6 +15,13 @@ import (
 // operations; the wallet user lock serializes spending. Stale reads are retried
 // by CP. An open reservation is money already held, not a reason to reject.
 func RebaseSeatQuota(ctx context.Context, id, actor, role int, group string, after, expected, ceiling int64, windows ...[]int64) (bool, error) {
+	return RebaseSeatSnapshot(ctx, id, actor, role, group, after, expected, ceiling, "", windows...)
+}
+
+// The caller must have accounted for the last applied CP credit. A matching
+// log watermark and quota alone cannot detect an outdated grant calculation
+// after a pause has reset the wallet to zero.
+func RebaseSeatSnapshot(ctx context.Context, id, actor, role int, group string, after, expected, ceiling int64, creditID string, windows ...[]int64) (bool, error) {
 	if id <= 0 || !ResetV2Actor(actor) || role < common.RoleAdminUser || !IsCarpoolSeatGroup(group) ||
 		!cycle146Enabled() || !DurableSeatWalletEnabled() || common.RedisEnabled || resetWriter() == 0 ||
 		after < 0 || ceiling < 0 {
@@ -51,7 +59,10 @@ func RebaseSeatQuota(ctx context.Context, id, actor, role int, group string, aft
 		if maxLog != after {
 			return nil
 		}
-		next, e := rebaseWindowBalances(tx, id, group, ceiling, windows)
+		next, e := rebaseWindowBalances(tx, id, group, ceiling, windows, creditID)
+		if e == errCreditChanged {
+			return nil
+		}
 		if e != nil {
 			return e
 		}
@@ -72,10 +83,27 @@ func RebaseSeatQuota(ctx context.Context, id, actor, role int, group string, aft
 	return applied, nil
 }
 
-func rebaseWindowBalances(tx *gorm.DB, id int, group string, ceiling int64, windows [][]int64) (int64, error) {
+var errCreditChanged = errors.New("credit changed during entitlement calculation")
+
+func LatestSeatCredit(ctx context.Context, id int) (string, error) {
+	if !cycle146Enabled() || !DurableSeatWalletEnabled() {
+		return "", nil
+	}
+	db, e := walletDB(ctx)
+	if e != nil {
+		return "", e
+	}
+	state, e := loadCycleWindows(db, id)
+	return state.LastCreditID, e
+}
+
+func rebaseWindowBalances(tx *gorm.DB, id int, group string, ceiling int64, windows [][]int64, creditID string) (int64, error) {
 	state, err := loadCycleWindows(tx, id)
 	if err != nil {
 		return 0, err
+	}
+	if state.LastCreditID != creditID {
+		return 0, errCreditChanged
 	}
 	if len(windows) == 0 {
 		floor := state.floor()

@@ -19,7 +19,7 @@ type cancelProof struct {
 }
 
 func cancelDecision(b model.SeatUsageBatch, root usageRoot, part c2Part, now time.Time) *model.CancelDecision {
-	if b.Wallet.State != model.WalletUnknown || len(b.Attempts) != 1 || part.Terminal != "downstream_cancelled_499" || part.Usage != nil ||
+	if !model.CanReviewCancellation(&b.Wallet, now) || len(b.Attempts) != 1 || part.Terminal != "downstream_cancelled_499" || part.Usage != nil ||
 		*part.Free || !*part.Forwarded || *part.Seq != 1 || *part.AccountID <= 0 || (part.Protocol != "responses" && part.Protocol != "chat") ||
 		!usageModelMatches(b.Attempts[0], part) || root.Started < model.CancelStartMS || root.Finished > now.UnixMilli()-300000 {
 		return nil

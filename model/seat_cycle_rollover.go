@@ -60,6 +60,26 @@ func (in SeatResetRequest) rollover(tx *gorm.DB, u *User, r *SeatResetIntent, op
 			return ErrWalletBusy
 		}
 	}
+	// A completed manual grant can predate delivery of an early upstream
+	// rollover. Fence the obsolete single-window command permanently. This
+	// does not assert that CP may extend the cycle: CP must prove ownership,
+	// its original grant and receipt separately. Never suppress other windows.
+	if !in.Manual && len(in.RolledWindows) == 0 && len(in.Constraints) == 0 {
+		var prior SeatResetIntent
+		q := tx.Where("target_id=? AND actor_id=? AND expected_group=? AND state=? AND instance=? AND cycle_start>=? AND cycle_start<? AND ceiling_quota=?",
+			u.Id, in.ActorID, u.Group, "applied", manualMarker, in.CycleStart, in.ExpiresAt, in.CeilingQuota).
+			Order("cycle_start DESC").Limit(1).Find(&prior)
+		if q.Error != nil {
+			return q.Error
+		}
+		if prior.ID != "" && prior.ActiveBusinessKey != nil && prior.BusinessKey == *prior.ActiveBusinessKey && prior.Quota == in.CeilingQuota {
+			r.ActiveBusinessKey = nil
+			r.State, r.Instance, r.Epoch, r.Version = "cancelled", "manual-covered", epoch, 1
+			r.CycleStart, r.WindowSeconds = in.CycleStart, in.WindowSeconds
+			op.Cancelled = true
+			return tx.Save(op).Error
+		}
+	}
 	next := in.CeilingQuota
 	windows, err := loadCycleWindows(tx, u.Id)
 	if err != nil {
