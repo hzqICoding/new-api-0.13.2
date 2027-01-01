@@ -20,13 +20,19 @@ var (
 type Mode string
 
 const (
-	Off         Mode  = "off"
-	Observe     Mode  = "observe"
-	Enforce     Mode  = "enforce"
-	MiB         int64 = 1 << 20
-	largeBudget       = 64 * MiB
-	totalBudget       = 96 * MiB
-	maxQueue          = 4
+	Off              Mode  = "off"
+	Observe          Mode  = "observe"
+	Enforce          Mode  = "enforce"
+	MiB              int64 = 1 << 20
+	RegularBodyLimit       = 64 * MiB
+	CompactBodyLimit       = 96 * MiB
+	largeBudget            = RegularBodyLimit
+	totalBudget            = 96 * MiB
+	// A compact request can retain its input, an encoded attempt and one
+	// rewrite/consolidation buffer. The regular pool keeps its original caps.
+	compactWorkingBudget = 3 * CompactBodyLimit
+	compactTotalBudget   = compactWorkingBudget + (totalBudget - largeBudget)
+	maxQueue             = 4
 )
 
 type Config struct {
@@ -115,6 +121,7 @@ func (s *Scheduler) Snapshot() Snapshot {
 type waiter struct {
 	user            int
 	size            int64
+	compact         bool
 	start, deadline time.Time
 	done            chan struct{}
 	changed         chan struct{}
@@ -123,6 +130,10 @@ type waiter struct {
 }
 
 func (s *Scheduler) Acquire(ctx context.Context, userID int, declared int64, deadline time.Time) (*Ticket, error) {
+	return s.AcquireForBody(ctx, userID, declared, deadline, false)
+}
+
+func (s *Scheduler) AcquireForBody(ctx context.Context, userID int, declared int64, deadline time.Time, compact bool) (*Ticket, error) {
 	if declared < -1 {
 		return nil, ErrTooLarge
 	}
@@ -136,18 +147,18 @@ func (s *Scheduler) Acquire(ctx context.Context, userID int, declared int64, dea
 	now := time.Now()
 	s.dispatch(now)
 	c := s.cfg
-	if c.Mode == Off {
+	if c.Mode == Off && !compact {
 		s.mu.Unlock()
 		return &Ticket{}, nil
 	}
 	if deadline.IsZero() || deadline.After(start.Add(c.Wait)) {
 		deadline = start.Add(c.Wait)
 	}
-	need := initial(size, int64(c.ThresholdMiB)*MiB)
-	err := s.live.check(userID, charge{}, need, s.pressure.Slots)
-	if c.Mode == Enforce {
+	need := initial(size, int64(c.ThresholdMiB)*MiB, compact)
+	if c.Mode == Enforce || need.compact {
+		err := s.live.check(userID, charge{}, need, s.pressure.Slots)
 		switch {
-		case size > largeBudget:
+		case size > bodyLimit(compact):
 			err = ErrTooLarge
 		case userID <= 0:
 			err = ErrUser
@@ -166,7 +177,7 @@ func (s *Scheduler) Acquire(ctx context.Context, userID int, declared int64, dea
 				}
 			}
 			if err != nil && len(s.waiting) < maxQueue {
-				w := &waiter{user: userID, size: size, start: start, deadline: deadline, done: make(chan struct{}), changed: make(chan struct{}, 1)}
+				w := &waiter{user: userID, size: size, compact: compact, start: start, deadline: deadline, done: make(chan struct{}), changed: make(chan struct{}, 1)}
 				s.waiting = append(s.waiting, w)
 				s.live.Queued++
 				s.live.Waited++
@@ -180,21 +191,21 @@ func (s *Scheduler) Acquire(ctx context.Context, userID int, declared int64, dea
 			return nil, err
 		}
 	}
-	t := s.grant(userID, size, deadline, now)
+	t := s.grant(userID, size, deadline, now, compact)
 	s.mu.Unlock()
 	return t, nil
 }
 
-func (s *Scheduler) grant(user int, size int64, deadline, now time.Time) *Ticket {
-	if s.cfg.Mode == Off {
+func (s *Scheduler) grant(user int, size int64, deadline, now time.Time, compact bool) *Ticket {
+	if s.cfg.Mode == Off && !compact {
 		return &Ticket{}
 	}
-	t := &Ticket{s: s, user: user, mode: s.cfg.Mode, threshold: int64(s.cfg.ThresholdMiB) * MiB, input: size}
-	t.live = initial(size, t.threshold)
+	t := &Ticket{s: s, user: user, mode: s.cfg.Mode, threshold: int64(s.cfg.ThresholdMiB) * MiB, input: size, compact: compact}
+	t.live = initial(size, t.threshold, compact)
 	s.live.admit(user, t.live)
 	if t.mode == Observe {
 		for i := range s.shadow {
-			s.shadow[i].simulate(&t.shadow[i], user, initial(size, threshold(i)), now, deadline, s.pressure.Slots)
+			s.shadow[i].simulate(&t.shadow[i], user, initial(size, threshold(i), compact), now, deadline, s.pressure.Slots, bodyLimit(compact))
 		}
 	}
 	return t
@@ -256,7 +267,7 @@ func (s *Scheduler) finish(i int, now time.Time, err error) {
 	s.live.Queued--
 	s.live.WaitNanos += now.Sub(w.start).Nanoseconds()
 	if err == nil {
-		w.ticket = s.grant(w.user, w.size, w.deadline, now)
+		w.ticket = s.grant(w.user, w.size, w.deadline, now, w.compact)
 	} else {
 		if errors.Is(err, context.DeadlineExceeded) {
 			s.live.TimedOut++
@@ -294,11 +305,11 @@ func (s *Scheduler) dispatch(now time.Time) {
 				chosen, fail = i, errors.Join(s.waitReason(w), context.DeadlineExceeded)
 				break
 			}
-			if s.cfg.Mode != Enforce {
+			need := initial(w.size, int64(s.cfg.ThresholdMiB)*MiB, w.compact)
+			if s.cfg.Mode != Enforce && !need.compact {
 				chosen = i
 				break
 			}
-			need := initial(w.size, int64(s.cfg.ThresholdMiB)*MiB)
 			err := s.live.check(w.user, charge{}, need, s.pressure.Slots)
 			if err != nil {
 				if !need.large {

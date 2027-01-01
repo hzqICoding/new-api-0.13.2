@@ -61,7 +61,11 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	if err != nil {
 		return types.NewError(fmt.Errorf("failed to copy request to GeneralOpenAIRequest: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
-	if request.Reasoning != nil && !channel.IsLocalCodexBaseURL(info.ChannelBaseUrl) {
+	localCodex := channel.IsLocalCodexBaseURL(info.ChannelBaseUrl)
+	if !localCodex {
+		request.ClientMetadata = nil
+	}
+	if request.Reasoning != nil && !localCodex {
 		if info.RelayMode == relayconstant.RelayModeResponsesCompact {
 			request.Reasoning = nil
 		} else {

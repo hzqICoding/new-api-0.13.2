@@ -34,13 +34,8 @@ func Distribute() func(c *gin.Context) {
 		channelId, ok := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId)
 		// Gemini derives its model from the URL. Materialize authenticated
 		// text bodies here too so no oversized body reaches pricing.
-		if admission.FromContext(c.Request.Context()) != nil {
-			if _, err := common.GetBodyStorage(c); err != nil {
-				if !abortBodyAdmission(c, err) {
-					abortWithOpenAiMessage(c, http.StatusBadRequest, "请求体无效")
-				}
-				return
-			}
+		if admission.FromContext(c.Request.Context()) != nil && !validateRelayBody(c) {
+			return
 		}
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
 		if err != nil && abortBodyAdmission(c, err) {

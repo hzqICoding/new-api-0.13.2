@@ -77,7 +77,10 @@ func (r *decoderBudget) Read(p []byte) (int, error) {
 
 func readAdmittedBody(ctx context.Context, src io.Reader, declared, maxBytes int64) (BodyStorage, error) {
 	t := admission.FromContext(ctx)
-	limit := min(maxBytes, 64*admission.MiB)
+	limit := min(maxBytes, t.BodyLimit())
+	if t.BodyLimit() == admission.CompactBodyLimit {
+		limit = admission.CompactBodyLimit
+	}
 	if declared > limit {
 		return nil, ErrRequestBodyTooLarge
 	}
