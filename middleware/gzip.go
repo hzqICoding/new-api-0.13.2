@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/internal/admission"
+	"github.com/QuantumNous/new-api/internal/compaction"
 	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
 )
@@ -58,15 +59,8 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		maxMB := constant.MaxRequestBodyMB
-		if maxMB <= 0 {
-			maxMB = 32
-		}
 		limited := RelayBodyAdmissionRoute(c)
-		if limited && (constant.MaxRequestBodyMB <= 0 || maxMB > 64) {
-			maxMB = 64
-		}
-		maxBytes := int64(maxMB) << 20
+		maxBytes := relayRequestSizeLimit(c)
 		if limited && c.Request.ContentLength > maxBytes {
 			abortBodyAdmission(c, admission.ErrTooLarge)
 			return
@@ -91,13 +85,27 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 	}
 }
 
+func relayRequestSizeLimit(c *gin.Context) int64 {
+	if !RelayBodyAdmissionRoute(c) {
+		if constant.MaxRequestBodyMB > 0 {
+			return int64(constant.MaxRequestBodyMB) << 20
+		}
+		return 32 * admission.MiB
+	}
+	if compaction.Candidate(c.Request.Method, c.FullPath()) {
+		return admission.CompactBodyLimit
+	}
+	return common.RegularRelayBodyLimit()
+}
+
 // Abort before channel selection and precharge. Unknown parsing errors
 // continue through the original protocol-specific error handler.
 func abortBodyAdmission(c *gin.Context, err error) bool {
 	switch {
 	case common.IsRequestBodyTooLargeError(err), errors.Is(err, admission.ErrTooLarge):
 		c.Set(relayFailureReasonKey, "request_too_large")
-		abortWithOpenAiMessage(c, http.StatusRequestEntityTooLarge, "请求体过大，请减小后重试")
+		limit := relayRequestSizeLimit(c)
+		common.RejectRelayRequestSize(c, limit, limit == admission.CompactBodyLimit && compaction.Candidate(c.Request.Method, c.FullPath()))
 	case errors.Is(err, admission.ErrCapacity), errors.Is(err, admission.ErrUser):
 		status := http.StatusServiceUnavailable
 		if errors.Is(err, admission.ErrUser) {

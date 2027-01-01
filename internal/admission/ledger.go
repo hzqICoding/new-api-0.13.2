@@ -15,9 +15,10 @@ type Stats struct {
 
 type ledger struct {
 	Stats
-	users   map[int]int
-	last    int
-	pending []*simulation
+	compactBytes int64
+	users        map[int]int
+	last         int
+	pending      []*simulation
 }
 
 func newLedger() ledger     { return ledger{users: make(map[int]int)} }
@@ -28,10 +29,19 @@ func threshold(i int) int64 { return int64(8<<i) * MiB }
 type charge struct {
 	bytes                    int64
 	large, xl, user, parsing bool
+	compact                  bool
 }
 
-func initial(n, threshold int64) charge {
-	return charge{bytes: n, large: n > threshold, xl: n > 32*MiB, user: n > threshold, parsing: n > threshold}
+func initial(n, threshold int64, compact bool) charge {
+	return charge{bytes: n, large: n > threshold, xl: n > 32*MiB, user: n > threshold, parsing: n > threshold,
+		compact: compact && n > RegularBodyLimit}
+}
+
+func (c charge) compactBytes() int64 {
+	if c.compact {
+		return c.bytes
+	}
+	return 0
 }
 func (c charge) largeBytes() int64 {
 	if c.large {
@@ -48,15 +58,26 @@ func (b *ledger) check(user int, old, next charge, slots int) error {
 	if next.parsing && !old.parsing && b.Parsing >= slots {
 		return ErrCapacity
 	}
-	if next.xlParsing() && !old.xlParsing() && b.XLParsing >= 1 {
+	if next.xlParsing() && b.XLParsing-delta(false, old.xlParsing()) >= 1 && (!old.xlParsing() || next.compact && !old.compact) {
 		return ErrCapacity
 	}
 	// Existing permits survive pressure changes. A shrinking buffer is never
 	// refused, even when observe-mode traffic already exceeds the budget.
-	if next.bytes > old.bytes && next.bytes-old.bytes > totalBudget-b.TotalBytes {
+	if next.compact && next.bytes > old.bytes && (next.bytes > compactWorkingBudget || b.compactBytes > old.compactBytes()) {
 		return ErrCapacity
 	}
-	if next.largeBytes() > old.largeBytes() && next.largeBytes()-old.largeBytes() > largeBudget-b.LargeBytes {
+	if next.bytes > old.bytes && (next.compact || b.compactBytes > 0) &&
+		next.bytes-old.bytes > compactTotalBudget-b.TotalBytes {
+		return ErrCapacity
+	}
+	oldRegular := old.bytes - old.compactBytes()
+	nextRegular := next.bytes - next.compactBytes()
+	if nextRegular > oldRegular && nextRegular-oldRegular > totalBudget-(b.TotalBytes-b.compactBytes) {
+		return ErrCapacity
+	}
+	oldLarge := old.largeBytes() - old.compactBytes()
+	nextLarge := next.largeBytes() - next.compactBytes()
+	if nextLarge > oldLarge && nextLarge-oldLarge > largeBudget-(b.LargeBytes-b.compactBytes) {
 		return ErrCapacity
 	}
 	return nil
@@ -74,6 +95,7 @@ func delta(old, next bool) int {
 
 func (b *ledger) apply(user int, old, next charge) {
 	b.TotalBytes += next.bytes - old.bytes
+	b.compactBytes += next.compactBytes() - old.compactBytes()
 	b.LargeBytes += next.largeBytes() - old.largeBytes()
 	b.PeakBytes = max(b.PeakBytes, b.TotalBytes)
 	b.PeakLargeBytes = max(b.PeakLargeBytes, b.LargeBytes)
@@ -110,10 +132,10 @@ type simulation struct {
 	start, deadline  time.Time
 }
 
-func (b *ledger) simulate(p *simulation, user int, need charge, now, deadline time.Time, slots int) {
+func (b *ledger) simulate(p *simulation, user int, need charge, now, deadline time.Time, slots int, limit int64) {
 	p.user = user
 	err := b.check(user, charge{}, need, slots)
-	if need.bytes > largeBudget {
+	if need.bytes > limit {
 		err = ErrTooLarge
 	}
 	if err == nil {

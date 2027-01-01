@@ -6,12 +6,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
+
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	common2 "github.com/QuantumNous/new-api/common"
+
+	"github.com/QuantumNous/new-api/internal/compaction"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
@@ -320,6 +324,12 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		return nil, err
 	}
 	applyHeaderOverrideToRequest(req, headerOverride)
+	if compaction.Candidate(c.Request.Method, c.Request.URL.Path) && compaction.Candidate(req.Method, req.URL.Path) &&
+		IsLocalCodexBaseURL(info.ChannelBaseUrl) && isLocalCodexURL(req.URL) {
+		if values := c.Request.Header.Values(compaction.TurnMetadataHeader); len(values) > 0 {
+			req.Header[compaction.TurnMetadataHeader] = slices.Clone(values)
+		}
+	}
 	codexEffort := codexPersistentEffort(info, req, requestBody)
 	if codexEffort == persistentEffort {
 		req = req.WithContext(c.Request.Context())

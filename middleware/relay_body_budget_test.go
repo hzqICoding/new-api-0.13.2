@@ -31,7 +31,7 @@ func budgetRouter(t *testing.T, s *admission.Scheduler, allow bool, panicAfter b
 	t.Cleanup(func() { constant.MaxRequestBodyMB = old })
 	r := gin.New()
 	r.Use(DecompressRequestMiddleware(), BodyStorageCleanup())
-	r.POST("/v1/responses", func(c *gin.Context) {
+	r.POST("/v1/chat/completions", func(c *gin.Context) {
 		if !allow {
 			c.AbortWithStatus(401)
 			return
@@ -59,7 +59,7 @@ func budgetRouter(t *testing.T, s *admission.Scheduler, allow bool, panicAfter b
 
 func bodyCheck(t *testing.T, r http.Handler, body io.Reader, encoding string, declared int64) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", body)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", body)
 	req.ContentLength = declared
 	if declared < 0 {
 		req.TransferEncoding = []string{"chunked"}
