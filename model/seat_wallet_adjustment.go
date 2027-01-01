@@ -56,6 +56,9 @@ func AdjustSeatWallet(ctx context.Context, id, kind, taskRef string, target int,
 				entry.ModelName = op.ModelName
 			}
 			entry.CreatedAt = time.Now().Unix()
+			if cycleLedgerEnabled() && op.CreatedAt > 0 {
+				entry.CreatedAt = op.CreatedAt
+			}
 			if err := writeWalletLog(tx, user, &entry); err != nil {
 				return err
 			}

@@ -218,6 +218,12 @@ func SeatResetV2(ctx context.Context, action string, in SeatResetRequest) (SeatR
 	switch action {
 	case "receipt":
 		return in.read(ctx)
+	case "rollover":
+		if !cycle146Enabled() || common.RedisEnabled || !DurableSeatWalletEnabled() ||
+			in.WindowSeconds <= 0 || in.CycleStart <= 0 || in.CeilingQuota < 0 ||
+			in.ExpiresAt <= in.CycleStart || in.ExpiresAt-in.CycleStart > in.WindowSeconds {
+			return SeatResetResult{}, ErrWalletUnavailable
+		}
 	case "cancel", "release", "prepare", "apply":
 	default:
 		return in.result("conflict"), nil
@@ -297,6 +303,16 @@ func (in SeatResetRequest) commit(ctx context.Context, action string, gate *rese
 		if epoch == 0 {
 			return ErrWriterUnavailable
 		}
+		// Take the seat lock before the first snapshot read. Reservations and
+		// completions serialize on this row, never on the network lifetime of a stream.
+		var cycleUser *User
+		if action == "rollover" {
+			u, err := walletUser(tx, in.TargetID)
+			if err != nil {
+				return err
+			}
+			cycleUser = u
+		}
 		legacy, e := lockQuotaResetOperation(tx, in.OperationID, in.ActorID, in.TargetID)
 		if e != nil {
 			return e
@@ -307,7 +323,7 @@ func (in SeatResetRequest) commit(ctx context.Context, action string, gate *rese
 		}
 		create := r.ID == ""
 		if create {
-			if (action != "prepare" && action != "cancel") || legacy.Applied || legacy.Cancelled || legacy.ExpiresAt != 0 {
+			if (action != "prepare" && action != "cancel" && action != "rollover") || legacy.Applied || legacy.Cancelled || legacy.ExpiresAt != 0 {
 				return ErrAdminResourceConflict
 			}
 			r = SeatResetIntent{ID: in.OperationID, BusinessKey: in.BusinessKey, ActiveBusinessKey: &in.BusinessKey, Binding: in.Binding, TargetID: in.TargetID, ActorID: in.ActorID, ExpectedGroup: in.ExpectedGroup, ExpiresAt: in.ExpiresAt}
@@ -328,11 +344,21 @@ func (in SeatResetRequest) commit(ctx context.Context, action string, gate *rese
 				r.State = "released"
 			}
 		} else if r.State == "applied" || r.State == "cancelled" {
+			if r.State == "applied" && action == "rollover" && (r.Instance != cycleMarker || r.CycleStart != in.CycleStart || r.WindowSeconds != in.WindowSeconds || r.CeilingQuota != in.CeilingQuota) {
+				return ErrAdminResourceConflict
+			}
 			if r.State == "applied" && action == "apply" && (in.DeltaQuota != r.DeltaQuota || in.CeilingQuota != r.CeilingQuota || in.ExpectedQuota != r.BeforeQuota || in.LogID != r.LogID) {
 				return ErrAdminResourceConflict
 			}
 			out = r.receipt(in)
 			return tx.Unscoped().Model(&User{}).Select("quota").Where("id = ?", in.TargetID).Scan(&out.CurrentQuota).Error
+		} else if action == "rollover" {
+			if !create {
+				return ErrAdminResourceConflict
+			}
+			if e = in.rollover(tx, cycleUser, &r, legacy, epoch); e != nil {
+				return e
+			}
 		} else if action == "cancel" {
 			r.ActiveBusinessKey = nil
 			r.State, r.TokenHash, r.LeaseUntil = "cancelled", "", 0

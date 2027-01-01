@@ -75,6 +75,13 @@ func TestCancel499MySQL84(t *testing.T) {
 	}()
 	require.NoError(t, db.Create(&User{Id: 701, Group: walletTestGroup, Username: "synthetic", Status: common.UserStatusEnabled, Quota: 1000000}).Error)
 	require.NoError(t, db.Create(&Token{Id: 702, UserId: 701, Group: walletTestGroup, Key: "fixture-only", Status: common.TokenStatusEnabled, UnlimitedQuota: true, RemainQuota: 300000}).Error)
+	if os.Getenv("FIXTURE146_ROLLOVER") == "true" {
+		require.NoError(t, db.AutoMigrate(&QuotaData{}))
+		require.NoError(t, db.Create(&Channel{Id: 704, Name: "fixture", Status: 1}).Error)
+		in := SeatResetRequest{OperationID: strings.Repeat("a", 32), ExpectedGroup: walletTestGroup, ActorID: 123, ActorRole: common.RoleAdminUser, TargetID: 701, BusinessKey: strings.Repeat("c", 64), Binding: strings.Repeat("d", 64), ExpiresAt: time.Now().Unix() + 900}
+		concurrentCycle146(t, setup146(t, in), SeatWalletOperation{Fingerprint: strings.Repeat("b", 64), UserID: 701, TokenID: 702, SeatGroup: walletTestGroup, ModelName: "synthetic", ReservedQuota: 100000})
+		return
+	}
 	ctx := t.Context()
 	for i := 1; i <= 100; i++ {
 		op := SeatWalletOperation{ID: fmt.Sprintf("%064x", i), RequestID: fmt.Sprintf("test-%d", i), UserID: 701, TokenID: 702, ModelName: "synthetic", SeatGroup: walletTestGroup, Fingerprint: strings.Repeat("f", 64), ReservedQuota: 100}

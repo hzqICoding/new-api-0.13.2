@@ -18,6 +18,9 @@ func TestSeatResetV2StrictContract(t *testing.T) {
 		action, extra string
 		valid         bool
 	}{
+		{"rollover", `,"cycle_start":1799395200,"window_seconds":604800,"ceiling_quota":260000000`, true},
+		{"rollover", "", false}, {"rollover", apply, false},
+		{"rollover", `,"cycle_start":1,"window_seconds":0,"ceiling_quota":260000000`, false},
 		{"prepare", "", true}, {"prepare", `,"cycle_start":1`, true}, {"receipt", "", true},
 		{"cancel", "", true}, {"release", lease, true}, {"apply", apply, true},
 		{"apply", "", false}, {"apply", apply + `,"delta_quota":100`, false},

@@ -40,6 +40,7 @@ var (
 // The primary key is a user-scoped operation digest, never the client's
 // raw key, token or request. Retain terminal receipts across process restarts.
 type SeatWalletOperation struct {
+	ArchivedPeriod  bool   `gorm:"-" json:"-"`
 	TokenIdentity   string `gorm:"size:64" json:"-"`
 	ClientIP        string `gorm:"-" json:"-"`
 	ID              string `gorm:"size:64;primaryKey"`
@@ -150,6 +151,15 @@ func walletUser(tx *gorm.DB, id int) (*User, error) {
 
 func walletOpen(tx *gorm.DB, userID int, exclusiveOnly bool) (bool, error) {
 	q := tx.Model(&SeatWalletOperation{}).Where("user_id = ? AND state IN ?", userID, []string{WalletReserved, WalletDispatching, WalletAccepted, WalletUnknown})
+	if cycleLedgerEnabled() {
+		start, err := cycleFloor(tx, userID)
+		if err != nil {
+			return false, err
+		}
+		if start > 0 {
+			q = q.Where("created_at >= ?", start)
+		}
+	}
 	if exclusiveOnly {
 		q = q.Where("is_exclusive = ?", true)
 	}
@@ -214,6 +224,17 @@ func BeginSeatWallet(ctx context.Context, in SeatWalletOperation) error {
 }
 
 func postSeatWallet(tx *gorm.DB, op *SeatWalletOperation, user *User, delta int, authorize bool) error {
+	if op.Version > 0 && cycleLedgerEnabled() {
+		floor, err := cycleFloor(tx, user.Id)
+		if err != nil {
+			return err
+		}
+		op.ArchivedPeriod = op.CreatedAt < floor
+		// Never extend credit on an old open request after its period has ended.
+		if op.ArchivedPeriod && authorize && delta > 0 {
+			return ErrWalletFunds
+		}
+	}
 	if user.Group != op.SeatGroup {
 		return ErrWalletConflict
 	}
@@ -249,7 +270,13 @@ func postSeatWallet(tx *gorm.DB, op *SeatWalletOperation, user *User, delta int,
 		return nil
 	}
 	// Confirmed actual usage can overdraw a low-balance wallet, as before.
-	wallet, ok1 := seatTransferQuotaSum(user.Quota, -int64(delta))
+	// Token limits and all-time usage still track the original request.
+	// A previous period's reservation/refund can never change this period's balance.
+	debit := delta
+	if op.ArchivedPeriod {
+		debit = 0
+	}
+	wallet, ok1 := seatTransferQuotaSum(user.Quota, -int64(debit))
 	remain, ok2 := seatTransferQuotaSum(token.RemainQuota, -int64(delta))
 	used, ok3 := seatTransferQuotaSum(token.UsedQuota, int64(delta))
 	if !ok1 || !ok2 || !ok3 {
@@ -294,6 +321,9 @@ func persistWallet(tx *gorm.DB, op *SeatWalletOperation, action string, delta, l
 		if res.RowsAffected != 1 {
 			return ErrWalletConflict
 		}
+	}
+	if op.ArchivedPeriod {
+		delta = 0
 	}
 	return tx.Create(&SeatWalletEvent{
 		ID: fmt.Sprintf("%s:%d", op.ID, op.Version), OperationID: op.ID, Action: action, State: op.State,
