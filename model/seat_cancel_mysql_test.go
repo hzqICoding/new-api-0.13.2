@@ -56,6 +56,9 @@ func TestCancel499MySQL84(t *testing.T) {
 			// Reproduce pre-144B DDL and ensure existing rows get zero, not NULL.
 			require.NoError(t, db.Exec("ALTER TABLE seat_wallet_operations DROP COLUMN isolated_at").Error)
 			require.False(t, SeatIsolationReady(db))
+			require.NoError(t, db.Exec("ALTER TABLE admin_quota_reset_operations DROP COLUMN credit_binding").Error)
+			require.NoError(t, db.Exec("INSERT INTO admin_quota_reset_operations(id,actor_id,target_id,applied) VALUES ('pre144',42,799,1)").Error)
+			require.False(t, SeatCreditSchemaReady(db))
 			require.NoError(t, db.Exec("INSERT INTO seat_wallet_operations(id,fingerprint,user_id,state) VALUES ('pre144','test',799,'refunded')").Error)
 		}
 		return
@@ -83,12 +86,18 @@ func TestCancel499MySQL84(t *testing.T) {
 	require.NoError(t, db.Create(&Token{Id: 702, UserId: 701, Group: walletTestGroup, Key: "fixture-only", Status: common.TokenStatusEnabled, UnlimitedQuota: true, RemainQuota: 300000}).Error)
 	if os.Getenv("FIXTURE144B") == "true" {
 		require.True(t, SeatIsolationReady(db))
+		require.True(t, SeatCreditSchemaReady(db))
+		require.True(t, db.Migrator().HasTable(&SeatCycleWindowBalance{}))
+		var untouched int64
+		require.NoError(t, db.Raw("SELECT COUNT(*) FROM admin_quota_reset_operations WHERE id='pre144' AND applied=1 AND credit_binding=''").Scan(&untouched).Error)
+		require.EqualValues(t, 1, untouched)
 		var old int64
 		require.NoError(t, db.Raw("SELECT COUNT(*) FROM seat_wallet_operations WHERE id='pre144' AND isolated_at=0").Scan(&old).Error)
 		require.EqualValues(t, 1, old)
 		require.NoError(t, db.AutoMigrate(&QuotaData{}))
 		require.NoError(t, db.Create(&Channel{Id: 704, Name: "fixture", Status: 1}).Error)
 		mysqlSeatRebase(t)
+		mysqlCreditConflict(t)
 		return
 	}
 	if os.Getenv("FIXTURE146_ROLLOVER") == "true" {
@@ -116,7 +125,7 @@ func TestCancel499MySQL84(t *testing.T) {
 			locks.Add(1)
 		}
 	}))
-	d := SeatUsageDecision{Disposition: WalletRefunded, Digest: strings.Repeat("b", 64), Cancel: &CancelDecision{Source: "legacy_usage_499", Output: 69, StartedMS: time.Now().Add(-7 * time.Minute).UnixMilli(), FinishedMS: time.Now().Add(-6 * time.Minute).UnixMilli(), Budget: CancelBudget{Enabled: true, MaxTokens: 1500, HourCount: 12, DayCount: 40, HourTokens: 6000, DayTokens: 15000}}}
+	d := SeatUsageDecision{Disposition: CancelAwaitUsage, Digest: strings.Repeat("b", 64), Cancel: &CancelDecision{Source: "legacy_usage_499", Output: 69, StartedMS: time.Now().Add(-7 * time.Minute).UnixMilli(), FinishedMS: time.Now().Add(-6 * time.Minute).UnixMilli(), Budget: CancelBudget{Enabled: true, MaxTokens: 1500, HourCount: 12, DayCount: 40, HourTokens: 6000, DayTokens: 15000}}}
 	// Guarantee simultaneous open transactions before the locking user read.
 	var ready sync.WaitGroup
 	ready.Add(100)
@@ -148,16 +157,66 @@ func TestCancel499MySQL84(t *testing.T) {
 	}
 	require.EqualValues(t, 100, locks.Load())
 	var n int64
-	for outcome, want := range map[string]int64{CancelWaived: 12, "frequency_limit": 88} {
+	for outcome, want := range map[string]int64{CancelAwaitUsage: 12, "frequency_limit": 88} {
 		require.NoError(t, db.Model(&SeatCancelReceipt{}).Where("outcome = ?", outcome).Count(&n).Error)
 		require.Equal(t, want, n)
 	}
-	require.NoError(t, db.Model(&SeatWalletEvent{}).Where("action = ?", CancelWaived).Count(&n).Error)
-	require.EqualValues(t, 12, n)
+	require.NoError(t, db.Model(&SeatWalletEvent{}).Where("action = ?", CancelHoldReleased).Count(&n).Error)
+	require.EqualValues(t, 100, n)
 	var user User
 	require.NoError(t, db.First(&user, 701).Error)
-	require.Equal(t, 991200, user.Quota)
+	require.Equal(t, 1000000, user.Quota)
 	require.NoError(t, db.Model(&Log{}).Count(&n).Error)
 	require.Zero(t, n)
-	t.Logf("mysql=%s transactions=100 budget_lock_reads=%d waived=12 blocked=88 balance=991200 consume=0", version, locks.Load())
+	t.Logf("mysql=%s transactions=100 budget_lock_reads=%d unpriced=12 flagged=88 waived=0 balance=1000000 consume=0", version, locks.Load())
+}
+
+// Apply and cancel race with the same durable ID. A writer which wins
+// at the row lock decides the result for all future retries.
+func mysqlCreditConflict(t *testing.T) {
+	t.Helper()
+	now := time.Now().Unix()
+	generation, err := SeatCreditGeneration(t.Context(), 701)
+	require.NoError(t, err)
+	for i := range 10 {
+		in := SeatCreditInput{Generation: generation, OperationID: fmt.Sprintf("%032x", i+5000), ExpectedGroup: walletTestGroup, DeltaQuota: 1000, WindowSeconds: 604800, WindowQuota: 1000, ValidUntil: now + 3600}
+		// Force both valid terminal orders at least once. The other eight
+		// IDs race without ordering the two types of request.
+		if i < 2 {
+			r, e := ApplySeatCredit(t.Context(), 701, 123, common.RoleAdminUser, in, i == 1)
+			require.NoError(t, e)
+			require.Equal(t, i == 0, r.Applied)
+		}
+		start := make(chan struct{})
+		errCh := make(chan error, 10)
+		for j := range 10 {
+			go func() {
+				<-start
+				_, e := ApplySeatCredit(t.Context(), 701, 123, common.RoleAdminUser, in, j%2 == 0)
+				errCh <- e
+			}()
+		}
+		close(start)
+		var first error
+		for range 10 {
+			if err := <-errCh; err != nil && first == nil {
+				first = err
+			}
+		}
+		require.NoError(t, first)
+		r, err := ApplySeatCredit(t.Context(), 701, 123, common.RoleAdminUser, in, false)
+		require.NoError(t, err)
+		require.NotEqual(t, r.Applied, r.Cancelled)
+		mismatch := in
+		mismatch.WindowSeconds = 18000
+		_, err = ApplySeatCredit(t.Context(), 701, 123, common.RoleAdminUser, mismatch, false)
+		require.ErrorIs(t, err, ErrAdminResourceConflict)
+	}
+	var n, granted int64
+	require.NoError(t, DB.Raw("SELECT COUNT(*),SUM(applied) FROM admin_quota_reset_operations WHERE expires_at=-2 AND credit_binding<>'' AND applied<>cancelled").Row().Scan(&n, &granted))
+	require.EqualValues(t, 10, n)
+	require.Positive(t, granted)
+	require.Less(t, granted, int64(10))
+	balance146(t, 250000000+1000*granted)
+	t.Logf("100 concurrent credit/cancel attempts across 10 operation IDs: applied=%d cancelled=%d", granted, n-granted)
 }

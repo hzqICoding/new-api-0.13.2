@@ -2,6 +2,8 @@ package model
 
 import (
 	"context"
+	"math"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -11,7 +13,7 @@ import (
 // watermark, not a blind absolute write. The CP seat lock serializes plan
 // operations; the wallet user lock serializes spending. Stale reads are retried
 // by CP. An open reservation is money already held, not a reason to reject.
-func RebaseSeatQuota(ctx context.Context, id, actor, role int, group string, after, expected, ceiling int64) (bool, error) {
+func RebaseSeatQuota(ctx context.Context, id, actor, role int, group string, after, expected, ceiling int64, windows ...[]int64) (bool, error) {
 	if id <= 0 || !ResetV2Actor(actor) || role < common.RoleAdminUser || !IsCarpoolSeatGroup(group) ||
 		!cycle146Enabled() || !DurableSeatWalletEnabled() || common.RedisEnabled || resetWriter() == 0 ||
 		after < 0 || ceiling < 0 {
@@ -49,22 +51,13 @@ func RebaseSeatQuota(ctx context.Context, id, actor, role int, group string, aft
 		if maxLog != after {
 			return nil
 		}
-		floor, e := cycleFloor(tx, id)
+		next, e := rebaseWindowBalances(tx, id, group, ceiling, windows)
 		if e != nil {
 			return e
-		}
-		var held int64
-		e = tx.Model(&SeatWalletOperation{}).Where("user_id=? AND isolated_at=0 AND created_at>=? AND state IN ?", id, floor, []string{WalletUnknown, WalletReserved, WalletAccepted, WalletDispatching}).
-			Select("COALESCE(SUM(reserved_quota),0)").Scan(&held).Error
-		if e != nil {
-			return e
-		}
-		if held < 0 {
-			return ErrWalletConflict
 		}
 		// Preserve a negative provisional remainder: clamping it to zero would
 		// mint extra quota when a reservation larger than the new grant refunds.
-		if e = tx.Model(user).UpdateColumn("quota", ceiling-held).Error; e != nil {
+		if e = tx.Model(user).UpdateColumn("quota", next).Error; e != nil {
 			return e
 		}
 		applied = true
@@ -77,4 +70,71 @@ func RebaseSeatQuota(ctx context.Context, id, actor, role int, group string, aft
 		invalidateWallet(id)
 	}
 	return applied, nil
+}
+
+func rebaseWindowBalances(tx *gorm.DB, id int, group string, ceiling int64, windows [][]int64) (int64, error) {
+	state, err := loadCycleWindows(tx, id)
+	if err != nil {
+		return 0, err
+	}
+	if len(windows) == 0 {
+		floor := state.floor()
+		if len(state.Windows) > 1 {
+			// An older scalar caller cannot describe which limit changed. Keep
+			// the current window shape and subtract only the holds responsible
+			// for its current minimum.
+			withHolds, withoutHolds := state.minimum(), int64(math.MaxInt64)
+			for _, w := range state.Windows {
+				held, err := openWindowDebits(tx, id, w)
+				if err != nil {
+					return 0, err
+				}
+				room, ok := seatTransferQuotaSum(int(w.Balance), held)
+				if !ok {
+					return 0, ErrWalletConflict
+				}
+				withoutHolds = min(withoutHolds, int64(room))
+			}
+			return ceiling - (withoutHolds - withHolds), nil
+		}
+		if floor == 0 {
+			floor, err = legacyCycleFloor(tx, id)
+			if err != nil {
+				return 0, err
+			}
+		}
+		held, err := openWindowDebits(tx, id, cycleWindow{Start: floor})
+		return ceiling - held, err
+	}
+	state.Windows = make([]cycleWindow, 0, len(windows))
+	state.Group = group
+	state.Generation = common.GetUUID()
+	seen := make(map[int64]bool, len(windows))
+	now, minimum := time.Now().Unix(), int64(math.MaxInt64)
+	for _, w := range windows {
+		if len(w) != 4 || w[0] <= 0 || w[1] < 0 || w[1] > now || w[2] < 0 || w[3] < 0 || seen[w[0]] {
+			return 0, ErrAdminResourceConflict
+		}
+		held, err := openWindowDebits(tx, id, cycleWindow{Start: w[1]})
+		if err != nil {
+			return 0, err
+		}
+		seen[w[0]] = true
+		minimum = min(minimum, w[2])
+		state.Windows = append(state.Windows, cycleWindow{Seconds: w[0], Start: w[1], AfterLog: w[3], Balance: w[2] - held})
+	}
+	if minimum != ceiling {
+		return 0, ErrAdminResourceConflict
+	}
+	return state.minimum(), state.save(tx, id)
+}
+
+func openWindowDebits(tx *gorm.DB, id int, window cycleWindow) (int64, error) {
+	var held int64
+	err := tx.Model(&SeatWalletOperation{}).Where("user_id=? AND isolated_at=0 AND created_at>=? AND token_id>=? AND state IN ?", id, window.Start, window.FirstToken, []string{WalletUnknown, WalletReserved, WalletAccepted, WalletDispatching}).
+		Select("COALESCE(SUM(reserved_quota),0)").Scan(&held).Error
+	if err == nil && held < 0 {
+		err = ErrWalletConflict
+	}
+	return held, err
 }

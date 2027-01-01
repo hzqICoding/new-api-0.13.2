@@ -27,7 +27,10 @@ type SeatCancelReceipt struct {
 }
 
 const (
+	// Historical outcome only. Never mint a waiver from an estimate.
 	CancelWaived                = "cancel499_waived"
+	CancelAwaitUsage            = "cancel499_unpriced"
+	CancelHoldReleased          = "cancel499_release_hold"
 	CancelReview                = "cancel499_review"
 	LegacyStaticMaxTokens int64 = 300
 	CancelStartMS         int64 = 1798660220807
@@ -53,14 +56,20 @@ type CancelDecision struct {
 	Budget                CancelBudget
 }
 
-var cancelStats struct{ waived, large, frequent, volume atomic.Uint64 }
+var cancelStats struct{ waived, large, frequent, volume, unpriced atomic.Uint64 }
 
 func Cancel499Stats() map[string]uint64 {
-	return map[string]uint64{"waived": cancelStats.waived.Load(), "single_limit": cancelStats.large.Load(), "frequency_limit": cancelStats.frequent.Load(), "token_budget": cancelStats.volume.Load()}
+	return map[string]uint64{"unpriced": cancelStats.unpriced.Load(), "waived": cancelStats.waived.Load(), "single_limit": cancelStats.large.Load(), "frequency_limit": cancelStats.frequent.Load(), "token_budget": cancelStats.volume.Load()}
 }
 func reportCancel(ctx context.Context, outcome string) {
 	msg := "[seat_wallet] component=cancel499 event=" + outcome
+	if outcome != CancelWaived {
+		cancelStats.unpriced.Add(1)
+	}
 	switch outcome {
+	case CancelAwaitUsage:
+		logger.LogInfo(ctx, msg)
+		return
 	case CancelWaived:
 		cancelStats.waived.Add(1)
 		logger.LogInfo(ctx, msg)
@@ -86,7 +95,7 @@ func cancelOutcome(tx *gorm.DB, uid int, now int64, c *CancelDecision) (string, 
 		return "single_limit", nil
 	}
 	var prior []SeatCancelReceipt
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ? AND created_at > ? AND outcome = ?", uid, now-86400, CancelWaived).Order("created_at DESC").Limit(p.DayCount).Find(&prior).Error
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ? AND created_at > ? AND outcome IN ?", uid, now-86400, []string{CancelWaived, CancelAwaitUsage, "single_limit", "frequency_limit", "token_budget"}).Order("created_at DESC").Limit(p.DayCount).Find(&prior).Error
 	if err != nil {
 		return "", err
 	}
@@ -106,7 +115,7 @@ func cancelOutcome(tx *gorm.DB, uid int, now int64, c *CancelDecision) (string, 
 	if h > p.HourTokens || d > p.DayTokens {
 		return "token_budget", nil
 	}
-	return CancelWaived, nil
+	return CancelAwaitUsage, nil
 }
 
 func commitCancel(tx *gorm.DB, op *SeatWalletOperation, user *User, a SeatUsageAttempt, d SeatUsageDecision) (string, error) {
@@ -124,7 +133,7 @@ func commitCancel(tx *gorm.DB, op *SeatWalletOperation, user *User, a SeatUsageA
 		c.StartedMS < CancelStartMS || c.FinishedMS < c.StartedMS || now.UnixMilli()-c.FinishedMS < 300000 ||
 		common.UnmarshalJsonStr(a.Price, &frozen) != nil || !frozen.Automatic || frozen.Version != 1 || frozen.ExtraMeters || frozen.ExtraMeterReason != "" ||
 		op.State != WalletUnknown || op.TaskRef != "" || op.Adjustment != "" || op.AdjustmentLogID != 0 || op.AdjustedQuota != 0 || op.LogID != 0 || op.ActualQuota != 0 || op.ReservedQuota < 0 || op.ChannelID != a.ChannelID ||
-		op.RequestID == "" || a.DueAt <= 0 || d.Entry.Quota != 0 || d.Disposition != WalletRefunded {
+		op.RequestID == "" || a.DueAt <= 0 || d.Entry.Quota != 0 || d.Disposition != CancelAwaitUsage {
 		return "", ErrWalletConflict
 	}
 	// Work on a private policy copy. Concurrent foreground and periodic
@@ -154,30 +163,46 @@ func commitCancel(tx *gorm.DB, op *SeatWalletOperation, user *User, a SeatUsageA
 	if err := tx.Create(&receipt).Error; err != nil {
 		return "", err
 	}
-	disposition := CancelReview
-	if outcome == CancelWaived {
-		// Never convert an estimate into a monetary amount. Reverse only the
-		// frozen reservation through the existing user and token accounting path.
-		if err := postSeatWallet(tx, op, user, -op.ReservedQuota, false); err != nil {
-			return "", err
-		}
-		op.State = WalletRefunded
-		if err := persistWallet(tx, op, CancelWaived, -op.ReservedQuota, 0); err != nil {
-			return "", err
-		}
-		disposition = CancelWaived
-	} else if archiveDue(op) {
-		if err := archiveLocked(tx, op, user, ArchiveCancel); err != nil {
-			return "", err
-		}
-		disposition = ArchiveCancel
+	if err := releaseCancelHold(tx, op, user); err != nil {
+		return "", err
 	}
-	res := tx.Model(&SeatUsageAttempt{}).Where("id = ? AND operation_id = ? AND due_at > 0", a.ID, op.ID).Updates(map[string]any{"due_at": 0, "check_count": gorm.Expr("check_count + 1"), "receipt_digest": d.Digest, "disposition": disposition})
-	if res.Error != nil {
-		return "", res.Error
-	}
-	if res.RowsAffected != 1 {
-		return "", fmt.Errorf("cancel receipt: %w", ErrWalletConflict)
+	if err := scheduleCancelProof(tx, a, d.Digest, now.Unix(), true); err != nil {
+		return "", err
 	}
 	return outcome, AssertWriterLease(tx)
+}
+
+// A downstream disconnect is neither a provider usage receipt nor proof
+// that the request was free. Release the hold exactly once, preserving
+// unknown and the immutable cancellation evidence for later settlement.
+func releaseCancelHold(tx *gorm.DB, op *SeatWalletOperation, u *User) error {
+	if op.State != WalletUnknown || op.ActualQuota != 0 || op.LogID != 0 || op.Adjustment != "" || op.TaskRef != "" || op.ReservedQuota < 0 || op.ReservedQuota > MaxSeatWalletOperationQuota {
+		return ErrWalletConflict
+	}
+	held := op.ReservedQuota
+	if err := postSeatWallet(tx, op, u, -held, false); err != nil {
+		return err
+	}
+	op.ReservedQuota = 0
+	return persistWallet(tx, op, CancelHoldReleased, -held, 0)
+}
+
+// Bound retries independently of earlier pending checks. The final audit
+// row is not a terminal refund and cannot re-enter orphan waivers.
+func scheduleCancelProof(tx *gorm.DB, a SeatUsageAttempt, proof string, now int64, first bool) error {
+	due := int64(0)
+	if first {
+		due = now + 120
+	} else if a.CreatedAt > 0 && now-a.CreatedAt < 3600 {
+		due = now + 900
+	}
+	res := tx.Model(&SeatUsageAttempt{}).Where("id=? AND operation_id=? AND disposition=? AND due_at=?", a.ID, a.OperationID, a.Disposition, a.DueAt).
+		Updates(map[string]any{"due_at": due, "disposition": CancelAwaitUsage, "receipt_digest": proof, "check_count": gorm.Expr("check_count + 1")})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return fmt.Errorf("cancel receipt: %w", ErrWalletConflict)
+	}
+	return nil
 }

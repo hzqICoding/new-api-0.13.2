@@ -14,7 +14,6 @@ import (
 )
 
 const (
-	ArchiveCancel   = "archived_cancel_review"
 	ArchiveImage    = "archived_image_call"
 	ArchiveMeter    = "archived_extra_meter"
 	ArchiveUnsealed = "archived_unsealed"
@@ -23,7 +22,7 @@ const (
 
 func isArchive(s string) bool {
 	switch s {
-	case ArchiveCancel, ArchiveImage, ArchiveMeter, ArchiveUnsealed, ArchiveTier:
+	case ArchiveImage, ArchiveMeter, ArchiveUnsealed, ArchiveTier:
 		return true
 	}
 	return false
@@ -118,10 +117,16 @@ func ArchiveSeatOrphans(ctx context.Context, users map[string]string, channels m
 				if receipt.Outcome == CancelWaived || receipt.EvidenceDigest != a.ReceiptDigest {
 					return ErrWalletConflict
 				}
-				reason = ArchiveCancel
-				if e := tx.Model(&a).Updates(map[string]any{"disposition": reason, "due_at": 0}).Error; e != nil {
+				// Old 142 review receipts may still hold funds. Preserve the
+				// review and its risk classification, never force a refund.
+				if e := releaseCancelHold(tx, op, u); e != nil {
 					return e
 				}
+				reason = CancelAwaitUsage
+				if e := scheduleCancelProof(tx, a, a.ReceiptDigest, time.Now().Unix(), true); e != nil {
+					return e
+				}
+				return AssertWriterLease(tx)
 			} else {
 				// Synthetic audit record, deliberately not queryable as C2 evidence.
 				a := SeatUsageAttempt{ID: common.GetUUID(), OperationID: op.ID, DispatchVersion: op.Version, UserID: u.Id, TokenID: op.TokenID, TokenIdentity: op.TokenIdentity, ChannelID: op.ChannelID, SeatGroup: op.SeatGroup, RequestID: op.RequestID, ModelName: op.ModelName, Disposition: reason}

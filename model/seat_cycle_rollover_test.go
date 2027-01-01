@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"fmt"
+	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/require"
 	"strings"
 	"testing"
@@ -147,4 +148,111 @@ func concurrentCycle146(t *testing.T, in SeatResetRequest, op SeatWalletOperatio
 	require.NoError(t, e)
 	require.Zero(t, audit.LogMismatch)
 	t.Log("100 replays + previous refund + current settlement, one receipt, correct quota")
+}
+
+func Test144BRetainedWindowLateSettlement(t *testing.T) {
+	for _, typed := range []bool{false, true} {
+		t.Run(fmt.Sprint(typed), func(t *testing.T) {
+			in, op := resetFixture(t)
+			in = setup146(t, in)
+			in.WindowSeconds, in.CeilingQuota = 18000, 150000
+			longStart := in.CycleStart - 86400
+			in.Constraints = [][]int64{{longStart, 250000, 0}}
+			if typed {
+				in.Constraints[0] = append(in.Constraints[0], 604800)
+			}
+			ctx := t.Context()
+			refund := op146(t, op, 1, in.CycleStart-1, WalletReserved)
+			op.ReservedQuota = 0
+			late := op146(t, op, 2, in.CycleStart-1, WalletAccepted)
+			current := op146(t, op, 3, in.CycleStart, WalletAccepted)
+			require.EqualValues(t, 150000, do139(t, in, "rollover", "applied").Quota)
+			require.NoError(t, FinalizeSeatWallet(ctx, current.ID, 60000, &Log{Quota: 60000, ChannelId: 704}))
+			balance146(t, 90000)
+			require.NoError(t, FinalizeSeatWallet(ctx, late.ID, 50000, &Log{Quota: 50000, ChannelId: 704}))
+			balance146(t, 40000)
+			require.NoError(t, RefundSeatWallet(ctx, refund.ID))
+			require.NoError(t, RefundSeatWallet(ctx, refund.ID))
+			balance146(t, 90000)
+			var event SeatWalletEvent
+			require.NoError(t, DB.Where("operation_id=? AND action=?", refund.ID, WalletRefunded).Take(&event).Error)
+			require.Equal(t, -50000, event.Delta, "refund only increases the limiting balance")
+			require.EqualValues(t, 150000, do139(t, in, "rollover", "applied").Quota)
+		})
+	}
+}
+
+func Test144BStaggeredRolloverAndRebase(t *testing.T) {
+	in, op := resetFixture(t)
+	in = setup146(t, in)
+	ctx := t.Context()
+	longStart := in.CycleStart - 60
+	in.WindowSeconds, in.CeilingQuota = 18000, 200000
+	in.RolledWindows = [][]int64{{18000, in.CycleStart, 500000}, {604800, longStart, 200000}}
+	held := op146(t, op, 1, longStart+1, WalletReserved)
+	require.EqualValues(t, 100000, do139(t, in, "rollover", "applied").Quota)
+	stale := in
+	stale.OperationID, stale.BusinessKey = strings.Repeat("1", 32), strings.Repeat("1", 64)
+	stale.CycleStart, stale.WindowSeconds, stale.RolledWindows = longStart, 604800, nil
+	do139(t, stale, "rollover", "conflict")
+	next := in
+	next.OperationID, next.BusinessKey = strings.Repeat("2", 32), strings.Repeat("2", 64)
+	next.CycleStart, next.CeilingQuota, next.RolledWindows = in.CycleStart+30, 500000, nil
+	next.Constraints = [][]int64{{longStart, 200000, 0, 604800}}
+	require.EqualValues(t, 100000, do139(t, next, "rollover", "applied").Quota)
+	changed, err := RebaseSeatQuota(ctx, in.TargetID, in.ActorID, in.ActorRole, in.ExpectedGroup, 0, 100000, 180000,
+		[]int64{18000, next.CycleStart, 180000, 0}, []int64{604800, longStart, 200000, 0})
+	require.NoError(t, err)
+	require.True(t, changed)
+	balance146(t, 100000)
+	require.NoError(t, RefundSeatWallet(ctx, held.ID))
+	balance146(t, 180000)
+}
+
+func Test144BTransferClampDoesNotRefundOldHold(t *testing.T) {
+	in, op := resetFixture(t)
+	in = setup146(t, in)
+	in.WindowSeconds, in.CeilingQuota = 18000, 500000
+	in.Constraints = [][]int64{{in.CycleStart - 86400, 300000, 0, 604800}}
+	ctx := t.Context()
+	held := op146(t, op, 1, in.CycleStart-1, WalletReserved)
+	require.EqualValues(t, 200000, do139(t, in, "rollover", "applied").Quota)
+	master := common.IsMasterNode
+	common.IsMasterNode = true
+	defer func() { common.IsMasterNode = master }()
+	group, token := op.SeatGroup, op.TokenID
+	require.NoError(t, DB.Delete(&Token{}, 703).Error)
+	for i, target := range []string{"cptm-next", "cptm-final"} {
+		key := fmt.Sprintf("%032x", i+20)
+		_, err := AdminSeatTransfer(op.UserID, in.ActorID, in.ActorRole, SeatTransferInput{OperationID: key, Action: "prepare", SourceGroup: group, TargetGroup: target, TokenIDs: []int{token}})
+		require.NoError(t, err)
+		ceiling := 100000
+		out, err := AdminSeatTransfer(op.UserID, in.ActorID, in.ActorRole, SeatTransferInput{OperationID: key, Action: "commit", CeilingQuota: &ceiling})
+		require.NoError(t, err)
+		group, token = target, out.Tokens[0].NewID
+	}
+	op.SeatGroup, op.TokenID, op.ReservedQuota = group, token, 0
+	op.Exclusive = true
+	current := op146(t, op, 2, time.Now().Unix(), WalletAccepted)
+	require.NoError(t, FinalizeSeatWallet(ctx, current.ID, 20000, &Log{Quota: 20000, ChannelId: 704}))
+	require.NoError(t, RefundSeatWallet(ctx, held.ID))
+	balance146(t, 80000)
+}
+
+func Test144BManualResetsClearRetainedWindow(t *testing.T) {
+	in, op := resetFixture(t)
+	in = setup146(t, in)
+	in.WindowSeconds, in.CeilingQuota = 18000, 500000
+	in.Constraints = [][]int64{{in.CycleStart - 86400, 300000, 0, 604800}}
+	held := op146(t, op, 1, in.CycleStart-1, WalletReserved)
+	do139(t, in, "rollover", "applied")
+	in.RolledWindows, in.Constraints, in.WindowSeconds, in.CycleStart = nil, nil, 0, 0
+	in.OperationID, in.BusinessKey = strings.Repeat("1", 32), strings.Repeat("1", 64)
+	do139(t, in, "manual", "applied")
+	sameSecond := op146(t, op, 2, time.Now().Unix(), WalletReserved)
+	in.OperationID, in.BusinessKey = strings.Repeat("2", 32), strings.Repeat("2", 64)
+	do139(t, in, "manual", "applied")
+	require.NoError(t, RefundSeatWallet(t.Context(), held.ID))
+	require.NoError(t, RefundSeatWallet(t.Context(), sameSecond.ID))
+	balance146(t, in.CeilingQuota)
 }

@@ -38,12 +38,26 @@ func guardWalletPending(tx *gorm.DB, user *User) error {
 		Where("user_id = ? AND isolated_at = 0 AND (state NOT IN ? OR (task_ref <> ? AND adjustment = ?))",
 			user.Id, []string{WalletSettled, WalletRefunded}, "", "")
 	if cycleLedgerEnabled() {
-		floor, err := cycleFloor(tx, user.Id)
+		state, err := loadCycleWindows(tx, user.Id)
 		if err != nil {
 			return err
 		}
+		var floor int64
+		if len(state.Windows) == 0 {
+			floor, err = legacyCycleFloor(tx, user.Id)
+			if err != nil {
+				return err
+			}
+		} else {
+			floor = state.Windows[0].Start
+			for _, w := range state.Windows[1:] {
+				if w.FirstToken == 0 {
+					floor = min(floor, w.Start)
+				}
+			}
+		}
 		// Even the compatibility override must not require clearing a zero
-		// hold anomaly. Real reservations use the watermark-aware rebase API.
+		// hold anomaly. A real reservation in any live window can refund.
 		q = q.Where("created_at>=? AND (state<>? OR reserved_quota<>0 OR task_ref<>'')", floor, WalletUnknown)
 	}
 	result := q.Limit(1).Find(&pending)

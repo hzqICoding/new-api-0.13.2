@@ -346,6 +346,12 @@ func completeSeatTransfer(tx *gorm.DB, user *User, op SeatTransferOperation, pai
 			return err
 		}
 	}
+	if err := clampCycleWindows(tx, user, ceiling, pairs); err != nil {
+		return err
+	}
+	if err := advanceCreditGeneration(tx, user.Id); err != nil {
+		return err
+	}
 	return tx.Model(user).Updates(map[string]any{"group": op.TargetGroup, "quota": min(user.Quota, ceiling)}).Error
 }
 

@@ -35,6 +35,11 @@ func OverrideUserQuota(userID, quota int) (int, error) {
 				return err
 			}
 		}
+		if IsCarpoolSeatGroup(user.Group) {
+			if err := advanceCreditGeneration(tx, userID); err != nil {
+				return err
+			}
+		}
 		oldQuota = user.Quota
 		return tx.Model(&user).Update("quota", quota).Error
 	})

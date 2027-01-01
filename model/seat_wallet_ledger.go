@@ -40,8 +40,9 @@ var (
 // The primary key is a user-scoped operation digest, never the client's
 // raw key, token or request. Retain terminal receipts across process restarts.
 type SeatWalletOperation struct {
-	IsolatedAt      int64  `gorm:"not null;default:0" json:"-"`
-	ArchivedPeriod  bool   `gorm:"-" json:"-"`
+	IsolatedAt      int64 `gorm:"not null;default:0" json:"-"`
+	ArchivedPeriod  bool  `gorm:"-" json:"-"`
+	walletDelta     int
 	TokenIdentity   string `gorm:"size:64" json:"-"`
 	ClientIP        string `gorm:"-" json:"-"`
 	ID              string `gorm:"size:64;primaryKey"`
@@ -228,15 +229,27 @@ func BeginSeatWallet(ctx context.Context, in SeatWalletOperation) error {
 
 func postSeatWallet(tx *gorm.DB, op *SeatWalletOperation, user *User, delta int, authorize bool) error {
 	op.ArchivedPeriod = op.IsolatedAt > 0
-	if op.Version > 0 && cycleLedgerEnabled() {
-		floor, err := cycleFloor(tx, user.Id)
+	var windows cycleWindows
+	if cycleLedgerEnabled() {
+		var err error
+		windows, err = loadCycleWindows(tx, user.Id)
 		if err != nil {
 			return err
 		}
-		op.ArchivedPeriod = op.ArchivedPeriod || op.CreatedAt < floor
-		// Never extend credit on an old open request after its period has ended.
-		if op.ArchivedPeriod && authorize && delta > 0 {
-			return ErrWalletFunds
+		if op.Version > 0 {
+			floor := windows.floor()
+			if floor == 0 {
+				floor, err = legacyCycleFloor(tx, user.Id)
+				if err != nil {
+					return err
+				}
+				op.ArchivedPeriod = op.ArchivedPeriod || op.CreatedAt < floor
+			}
+			// A late settlement can belong to a retained window, but it must
+			// never extend the admission granted under the previous window.
+			if authorize && delta > 0 && (op.ArchivedPeriod || op.CreatedAt < floor) {
+				return ErrWalletFunds
+			}
 		}
 	}
 	if authorize && (user.Group != op.SeatGroup || op.ArchivedPeriod) {
@@ -275,10 +288,14 @@ func postSeatWallet(tx *gorm.DB, op *SeatWalletOperation, user *User, delta int,
 	}
 	// Confirmed actual usage can overdraw a low-balance wallet, as before.
 	// Token limits and all-time usage still track the original request.
-	// A previous period's reservation/refund can never change this period's balance.
 	debit := delta
 	if op.ArchivedPeriod {
 		debit = 0
+	} else if len(windows.Windows) > 0 {
+		debit, err = windows.post(tx, op, delta)
+		if err != nil {
+			return err
+		}
 	}
 	wallet, ok1 := seatTransferQuotaSum(user.Quota, -int64(debit))
 	remain, ok2 := seatTransferQuotaSum(token.RemainQuota, -int64(delta))
@@ -296,6 +313,7 @@ func postSeatWallet(tx *gorm.DB, op *SeatWalletOperation, user *User, delta int,
 	if result.RowsAffected != 1 {
 		return ErrWalletConflict
 	}
+	op.walletDelta = debit
 	return nil
 }
 
@@ -326,8 +344,8 @@ func persistWallet(tx *gorm.DB, op *SeatWalletOperation, action string, delta, l
 			return ErrWalletConflict
 		}
 	}
-	if op.ArchivedPeriod {
-		delta = 0
+	if delta != 0 {
+		delta = op.walletDelta
 	}
 	return tx.Create(&SeatWalletEvent{
 		ID: fmt.Sprintf("%s:%d", op.ID, op.Version), OperationID: op.ID, Action: action, State: op.State,
@@ -339,26 +357,29 @@ func mutateWallet(ctx context.Context, id string, fn func(*gorm.DB, *SeatWalletO
 	if len(id) != 64 {
 		return ErrWalletConflict
 	}
-	var userID int
-	err := walletTx(ctx, func(tx *gorm.DB) error {
-		var op SeatWalletOperation
-		// The user lock serializes with transfers. Use a locking read of the
-		// operation after that lock, never the possibly stale first snapshot.
-		if err := tx.Select("user_id").Take(&op, "id = ?", id).Error; err != nil {
-			return err
-		}
-		user, err := walletUser(tx.Unscoped(), op.UserID)
+	db, err := walletDB(ctx)
+	if err != nil {
+		return err
+	}
+	// Resolve the immutable owner before opening a transaction. The first
+	// snapshot in the write transaction must follow the user-row lock.
+	var locator SeatWalletOperation
+	if err = db.Select("user_id").Take(&locator, "id = ?", id).Error; err != nil {
+		return err
+	}
+	err = walletTx(ctx, func(tx *gorm.DB) error {
+		user, err := walletUser(tx.Unscoped(), locator.UserID)
 		if err != nil {
 			return err
 		}
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&op, "id = ?", id).Error; err != nil {
+		var op SeatWalletOperation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&op, "id = ? AND user_id = ?", id, user.Id).Error; err != nil {
 			return err
 		}
-		userID = op.UserID
 		return fn(tx, &op, user)
 	})
 	if err == nil {
-		invalidateWallet(userID)
+		invalidateWallet(locator.UserID)
 	}
 	return err
 }

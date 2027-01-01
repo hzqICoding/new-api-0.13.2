@@ -42,6 +42,7 @@ type SeatResetIntent struct {
 
 type SeatResetRequest struct {
 	Constraints                                      [][]int64
+	RolledWindows                                    [][]int64
 	Manual                                           bool
 	CycleStart, WindowSeconds                        int64
 	ActorID, ActorRole, TargetID                     int
@@ -106,7 +107,7 @@ func MigrateSeatResetV2(db *gorm.DB) error {
 	if db == nil || os.Getenv("LOG_SQL_DSN") != "" {
 		return ErrWalletUnavailable
 	}
-	return db.AutoMigrate(&SeatResetIntent{}, &SeatUsageAttempt{}, &SeatCancelReceipt{})
+	return db.AutoMigrate(&SeatResetIntent{}, &SeatUsageAttempt{}, &SeatCancelReceipt{}, &SeatCycleWindowBalance{})
 }
 
 func (in SeatResetRequest) result(state string) SeatResetResult {
@@ -225,7 +226,7 @@ func SeatResetV2(ctx context.Context, action string, in SeatResetRequest) (SeatR
 	case "receipt":
 		return in.read(ctx)
 	case "manual":
-		if !cycle146Enabled() || common.RedisEnabled || !DurableSeatWalletEnabled() || in.CeilingQuota < 0 || in.WindowSeconds != 0 || in.CycleStart != 0 || len(in.Constraints) != 0 {
+		if !cycle146Enabled() || common.RedisEnabled || !DurableSeatWalletEnabled() || in.CeilingQuota < 0 || in.WindowSeconds != 0 || in.CycleStart != 0 || len(in.Constraints) != 0 || len(in.RolledWindows) != 0 {
 			return SeatResetResult{}, ErrWalletUnavailable
 		}
 		in.Manual = true

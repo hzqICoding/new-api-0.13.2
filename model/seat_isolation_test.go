@@ -205,7 +205,7 @@ func Test144BReviewBudgetSurvivesArchive(t *testing.T) {
 	balance146(t, 1000000)
 	var a SeatUsageAttempt
 	require.NoError(t, DB.First(&a).Error)
-	require.Equal(t, ArchiveCancel, a.Disposition)
+	require.Equal(t, CancelAwaitUsage, a.Disposition)
 	var n int64
 	require.NoError(t, DB.Model(&SeatCancelReceipt{}).Count(&n).Error)
 	require.EqualValues(t, 2, n)

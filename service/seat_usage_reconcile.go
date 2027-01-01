@@ -347,6 +347,7 @@ func decideUsage(b model.SeatUsageBatch, results map[usageKey]usageRoot) model.S
 		}
 		if part.Cancel != nil || part.Terminal == "downstream_cancelled_499" {
 			decision.Cancel = cancelDecision(b, r, part, time.Now())
+			decision.Disposition = model.CancelAwaitUsage
 			if decision.Cancel == nil {
 				return pending
 			}
@@ -414,7 +415,7 @@ func reconcileUsagePass(ctx context.Context, cfg usageSettings, userID int, retr
 		// Only the owner with the original binding and reviewed channel may act.
 		// Normal settlements and shadow comparisons cannot move funds.
 		// Bypass the TTL only for an actionable open order.
-		canPost := cfg.Mode == "automatic" && (d.Disposition == model.WalletSettled || d.Disposition == model.WalletRefunded || d.Archive != "") &&
+		canPost := cfg.Mode == "automatic" && (d.Disposition == model.WalletSettled || d.Disposition == model.WalletRefunded || d.Disposition == model.CancelAwaitUsage || d.Archive != "") &&
 			(b.Wallet.State == model.WalletUnknown || b.Wallet.State == model.WalletDispatching || b.Wallet.State == model.WalletAccepted)
 		current, ok := cfg, true
 		if canPost {

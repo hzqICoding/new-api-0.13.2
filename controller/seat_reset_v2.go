@@ -32,6 +32,9 @@ func parseResetV2(c *gin.Context, action string, in *model.SeatResetRequest) boo
 		if _, ok := fields["constraints"]; ok {
 			allowed["constraints"] = &in.Constraints
 		}
+		if _, ok := fields["rolled_windows"]; ok {
+			allowed["rolled_windows"] = &in.RolledWindows
+		}
 		allowed["window_seconds"] = &in.WindowSeconds
 		allowed["cycle_start"] = &in.CycleStart
 		allowed["ceiling_quota"] = &in.CeilingQuota
@@ -55,7 +58,7 @@ func parseResetV2(c *gin.Context, action string, in *model.SeatResetRequest) boo
 	default:
 		return false
 	}
-	// All permitted keys and values are scalars without escaped delimiters.
+	// Values are scalars or numeric arrays. Reject duplicate object keys.
 	if len(fields) != len(allowed) || bytes.Count(raw, []byte(":")) != len(allowed) {
 		return false
 	}
@@ -101,45 +104,24 @@ func AdminSeatResetV2(c *gin.Context) {
 	adminResourceResult(c, result)
 }
 
-func AdminSeatCredit(c *gin.Context) {
-	if !c.GetBool("use_access_token") || len(c.Request.Header.Values("Authorization")) != 1 {
-		adminResourceError(c, 403, "service_auth_required")
-		return
-	}
-	var req struct {
-		ID    string `json:"operation_id"`
-		Group string `json:"expected_group"`
-		Delta int64  `json:"delta_quota"`
-	}
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil || id <= 0 || c.ShouldBindJSON(&req) != nil || !adminOperationPattern.MatchString(req.ID) || req.Delta <= 0 || !model.IsCarpoolSeatGroup(req.Group) {
-		adminResourceError(c, 400, "invalid_request")
-		return
-	}
-	if err = model.CreditSeat(c.Request.Context(), id, c.GetInt("id"), c.GetInt("role"), req.ID, req.Group, req.Delta); err != nil {
-		adminResourceError(c, 409, "credit_failed")
-		return
-	}
-	c.JSON(200, gin.H{"success": true, "data": gin.H{"applied": true}})
-}
-
 func AdminSeatRebase(c *gin.Context) {
 	if !c.GetBool("use_access_token") || len(c.Request.Header.Values("Authorization")) != 1 || !model.ResetV2Actor(c.GetInt("id")) {
 		adminResourceError(c, 403, "service_auth_required")
 		return
 	}
 	var req struct {
-		Group    string `json:"expected_group"`
-		Expected *int64 `json:"expected_quota"`
-		Through  *int64 `json:"through_log_id"`
-		Ceiling  *int64 `json:"ceiling_quota"`
+		Group    string    `json:"expected_group"`
+		Expected *int64    `json:"expected_quota"`
+		Through  *int64    `json:"through_log_id"`
+		Ceiling  *int64    `json:"ceiling_quota"`
+		Windows  [][]int64 `json:"windows"`
 	}
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil || id <= 0 || c.ShouldBindJSON(&req) != nil || req.Expected == nil || req.Through == nil || req.Ceiling == nil || *req.Through < 0 || *req.Ceiling < 0 || !model.IsCarpoolSeatGroup(req.Group) {
 		adminResourceError(c, 400, "invalid_request")
 		return
 	}
-	ok, err := model.RebaseSeatQuota(c.Request.Context(), id, c.GetInt("id"), c.GetInt("role"), req.Group, *req.Through, *req.Expected, *req.Ceiling)
+	ok, err := model.RebaseSeatQuota(c.Request.Context(), id, c.GetInt("id"), c.GetInt("role"), req.Group, *req.Through, *req.Expected, *req.Ceiling, req.Windows...)
 	if err != nil {
 		adminResourceError(c, 409, "rebase_unavailable")
 		return

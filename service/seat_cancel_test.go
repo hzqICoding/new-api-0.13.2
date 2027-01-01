@@ -63,7 +63,7 @@ func TestCancel499StrictDecision(t *testing.T) {
 			d := evaluateV1(b, r)
 			if name == "small" || name == "legacy" {
 				require.NotNil(t, d.Cancel)
-				require.Equal(t, model.WalletRefunded, d.Disposition)
+				require.Equal(t, model.CancelAwaitUsage, d.Disposition)
 				require.Zero(t, d.Entry.Quota)
 			} else {
 				require.Nil(t, d.Cancel)
@@ -71,4 +71,16 @@ func TestCancel499StrictDecision(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCancel499WithAuthoritativeCompletion(t *testing.T) {
+	b, r := usageV1(t)
+	b.Wallet.State = model.WalletUnknown
+	// Downstream gone at the end of a successful request; the signed
+	// upstream usage is still billable with the frozen price.
+	exact := evaluateV1(b, r)
+	require.Equal(t, model.WalletSettled, exact.Disposition)
+	require.Positive(t, exact.Entry.Quota)
+	r.Parts[0].Usage.Source = "estimated"
+	require.Equal(t, "pending", evaluateV1(b, r).Disposition)
 }

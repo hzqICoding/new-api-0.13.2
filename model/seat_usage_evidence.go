@@ -217,6 +217,18 @@ func CommitSeatUsage(ctx context.Context, b SeatUsageBatch, d SeatUsageDecision,
 		if err := tx.Model(&SeatWalletEvent{}).Where("operation_id = ? AND action = ?", op.ID, WalletDispatching).Count(&dispatches).Error; err != nil {
 			return err
 		}
+		// Once a cancellation has been recorded, only a fully priced,
+		// authoritative completion can move money. Repeated 499s, absence of
+		// evidence and contradictory no-forward reports must not waive it.
+		if len(attempts) == 1 && (attempts[0].Disposition == CancelAwaitUsage || attempts[0].Disposition == CancelReview) && (d.Disposition != WalletSettled || !automatic) {
+			if attempts[0].Disposition == CancelReview || !automatic || attempts[0].DueAt <= 0 {
+				return nil
+			}
+			if err := scheduleCancelProof(tx, attempts[0], attempts[0].ReceiptDigest, time.Now().Unix(), false); err != nil {
+				return err
+			}
+			return AssertWriterLease(tx)
+		}
 		if automatic && d.Archive != "" && d.Cancel == nil && d.Disposition == "pending" && len(attempts) == int(dispatches) && archiveDue(op) {
 			if err := archiveLocked(tx, op, user, d.Archive); err != nil {
 				return err

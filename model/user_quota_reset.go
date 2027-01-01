@@ -17,6 +17,7 @@ type AdminQuotaResetOperation struct {
 	DeltaQuota    int64
 	CeilingQuota  int64
 	ExpectedGroup string `gorm:"size:64"`
+	CreditBinding string `gorm:"size:64;not null;default:''"`
 	ExpiresAt     int64
 	Applied       bool
 	Cancelled     bool
@@ -79,7 +80,7 @@ func ApplyAdminQuotaReset(in AdminQuotaResetInput) (result AdminQuotaResetResult
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, in.TargetID).Error; err != nil {
 			return err
 		}
-		if user.Role >= in.ActorRole || op.ExpiresAt == -1 {
+		if user.Role >= in.ActorRole || op.ExpiresAt < 0 {
 			return ErrAdminResourceConflict
 		}
 		result = AdminQuotaResetResult{Quota: int64(user.Quota), Applied: op.Applied, Cancelled: op.Cancelled}
@@ -139,7 +140,7 @@ func CancelAdminQuotaReset(id string, actor, role, target int) (result AdminQuot
 		if err != nil {
 			return err
 		}
-		if op.ExpiresAt == -1 {
+		if op.ExpiresAt < 0 {
 			return ErrAdminResourceConflict
 		}
 		// This only cancels the caller's own operation, never changes the user.

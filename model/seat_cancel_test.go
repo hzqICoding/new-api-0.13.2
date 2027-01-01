@@ -17,7 +17,7 @@ func cancellation(t *testing.T, tokens int64) (SeatUsageBatch, SeatUsageDecision
 	a.Price = `{"Version":1,"Automatic":true}`
 	a.PriceDigest = digest139(a.Price)
 	require.NoError(t, DB.Model(a).Updates(map[string]any{"price": a.Price, "price_digest": a.PriceDigest}).Error)
-	d := SeatUsageDecision{Disposition: WalletRefunded, Digest: strings.Repeat("c", 64), Cancel: &CancelDecision{
+	d := SeatUsageDecision{Disposition: CancelAwaitUsage, Digest: strings.Repeat("c", 64), Cancel: &CancelDecision{
 		Source: "stream_499_v1", StartedMS: time.Now().Add(-7 * time.Minute).UnixMilli(), FinishedMS: time.Now().Add(-6 * time.Minute).UnixMilli(), Output: tokens,
 		Budget: CancelBudget{Enabled: true, MaxTokens: 1500, HourCount: 12, DayCount: 40, HourTokens: 6000, DayTokens: 15000}}}
 	return b, d
@@ -35,17 +35,17 @@ func TestCancel499BudgetAndReset(t *testing.T) {
 		offset      int64
 		want        string
 	}{
-		{"zero", 0, 0, 0, 0, 0, CancelWaived}, {"normal", 69, 20, 0, 0, 0, CancelWaived},
-		{"exact", 1499, 1, 11, 10, 1, CancelWaived}, {"over", 4000, 0, 0, 0, 0, "single_limit"}, {"reasoning", 1200, 301, 0, 0, 0, "single_limit"},
+		{"zero", 0, 0, 0, 0, 0, CancelAwaitUsage}, {"normal", 69, 20, 0, 0, 0, CancelAwaitUsage},
+		{"exact", 1499, 1, 11, 10, 1, CancelAwaitUsage}, {"over", 4000, 0, 0, 0, 0, "single_limit"}, {"reasoning", 1200, 301, 0, 0, 0, "single_limit"},
 		{"hour", 1, 0, 12, 1, 10, "frequency_limit"}, {"day", 1, 0, 40, 1, 3800, "frequency_limit"},
 		{"hour tokens", 1, 0, 6, 1000, 0, "token_budget"}, {"day tokens", 1, 0, 15, 1000, 4000, "token_budget"},
-		{"aged out", 20, 0, 40, 1000, 86500, CancelWaived},
+		{"aged out", 20, 0, 40, 1000, 86500, CancelAwaitUsage},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, d := cancellation(t, tc.out)
 			d.Cancel.Reasoning = tc.reason
 			for i := range tc.prior {
-				require.NoError(t, DB.Create(&SeatCancelReceipt{OperationID: fmt.Sprintf("%064x", i), UserID: 701, CreatedAt: time.Now().Unix() - tc.offset, OutputEstimate: tc.priorCost, Outcome: CancelWaived}).Error)
+				require.NoError(t, DB.Create(&SeatCancelReceipt{OperationID: fmt.Sprintf("%064x", i), UserID: 701, CreatedAt: time.Now().Unix() - tc.offset, OutputEstimate: tc.priorCost, Outcome: CancelAwaitUsage}).Error)
 			}
 			before := Cancel499Stats()
 			require.NoError(t, CommitSeatUsage(t.Context(), b, d, true))
@@ -53,16 +53,17 @@ func TestCancel499BudgetAndReset(t *testing.T) {
 			var receipt SeatCancelReceipt
 			require.NoError(t, DB.Take(&receipt, "operation_id = ?", b.Wallet.ID).Error)
 			require.Equal(t, tc.want, receipt.Outcome)
-			if tc.want == CancelWaived {
-				walletAssert(t, 0, 0, 0)
-				var event SeatWalletEvent
-				require.NoError(t, DB.Where("action=?", CancelWaived).First(&event).Error)
-				require.Equal(t, -100000, event.Delta)
-				pendingPrepare(t, "held")
-			} else {
-				walletAssert(t, 100000, 0, 0)
+			walletAssert(t, 0, 0, 0)
+			var event SeatWalletEvent
+			require.NoError(t, DB.Where("action=?", CancelHoldReleased).First(&event).Error)
+			require.Equal(t, -100000, event.Delta)
+			var op SeatWalletOperation
+			require.NoError(t, DB.Where("id=?", b.Wallet.ID).Take(&op).Error)
+			require.Equal(t, WalletUnknown, op.State)
+			require.Zero(t, op.ReservedQuota)
+			require.Equal(t, before["unpriced"]+1, Cancel499Stats()["unpriced"])
+			if tc.want != CancelAwaitUsage {
 				require.Equal(t, before[tc.want]+1, Cancel499Stats()[tc.want])
-				pendingPrepare(t, "review")
 			}
 			report, err := SeatWalletAudit(t.Context())
 			require.NoError(t, err)
@@ -122,7 +123,68 @@ func TestCancel499Concurrent100(t *testing.T) {
 		require.Equal(t, 1, successes)
 		walletAssert(t, 0, 0, 0)
 		var n int64
-		require.NoError(t, DB.Model(&SeatWalletEvent{}).Where("action=?", CancelWaived).Count(&n).Error)
+		require.NoError(t, DB.Model(&SeatWalletEvent{}).Where("action=?", CancelHoldReleased).Count(&n).Error)
 		require.EqualValues(t, 1, n)
 	}
+}
+
+func TestCancel499LaterAuthority(t *testing.T) {
+	for _, risk := range []bool{false, true} {
+		t.Run(fmt.Sprint("flagged-", risk), func(t *testing.T) {
+			b, d := cancellation(t, 68)
+			if risk {
+				d.Cancel.Output = 5000
+			}
+			ctx := t.Context()
+			require.NoError(t, CommitSeatUsage(ctx, b, d, true))
+			// Neither a duplicate confirmation nor the time-based orphan
+			// rule can turn a review into free usage.
+			batch := func() SeatUsageBatch {
+				all, e := DueSeatUsage(ctx, 701)
+				require.NoError(t, e)
+				require.Len(t, all, 1)
+				return all[0]
+			}
+			next := batch()
+			require.Equal(t, CancelAwaitUsage, next.Attempts[0].Disposition)
+			require.Equal(t, WalletUnknown, next.Wallet.State)
+			require.Zero(t, next.Wallet.ReservedQuota)
+			require.NoError(t, CommitSeatUsage(ctx, next, d, true))
+			ambiguous := SeatUsageDecision{Disposition: "pending", Archive: ArchiveUnsealed, Digest: strings.Repeat("1", 64)}
+			require.NoError(t, CommitSeatUsage(ctx, batch(), ambiguous, true))
+			walletAssert(t, 0, 0, 0)
+			var n int64
+			require.NoError(t, DB.Model(&SeatWalletEvent{}).Where("action=?", CancelHoldReleased).Count(&n).Error)
+			require.EqualValues(t, 1, n)
+			next = batch()
+			require.NoError(t, CommitSeatUsage(ctx, next, decisionFixture(), false))
+			walletAssert(t, 0, 0, 0)
+			require.NoError(t, CommitSeatUsage(ctx, next, decisionFixture(), true))
+			require.Error(t, CommitSeatUsage(ctx, next, decisionFixture(), true))
+			walletAssert(t, 1234, 1234, 1)
+			report, err := SeatWalletAudit(ctx)
+			require.NoError(t, err)
+			require.Zero(t, report.LogMismatch)
+		})
+	}
+}
+func TestCancel499LegacyReviewIsNotForgiven(t *testing.T) {
+	b, d := cancellation(t, 4500)
+	ctx := t.Context()
+	a := b.Attempts[0]
+	require.NoError(t, DB.Model(&SeatUsageAttempt{}).Where("id=?", a.ID).Updates(map[string]any{"disposition": CancelReview, "receipt_digest": d.Digest, "due_at": 0}).Error)
+	require.NoError(t, DB.Model(&SeatWalletOperation{}).Where("id=?", b.Wallet.ID).UpdateColumn("created_at", time.Now().Unix()-1800).Error)
+	require.NoError(t, DB.Create(&SeatCancelReceipt{OperationID: b.Wallet.ID, UserID: 701, CreatedAt: time.Now().Unix() - 1000, Outcome: "single_limit", EvidenceDigest: d.Digest}).Error)
+	for range 2 {
+		require.NoError(t, ArchiveSeatOrphans(ctx, map[string]string{"701": a.Binding}, map[string]int64{"704": 12}))
+	}
+	walletAssert(t, 0, 0, 0)
+	var row SeatWalletOperation
+	require.NoError(t, DB.Where("id=?", b.Wallet.ID).Take(&row).Error)
+	require.Equal(t, WalletUnknown, row.State)
+	require.Zero(t, row.ReservedQuota)
+	var follow SeatUsageAttempt
+	require.NoError(t, DB.Where("id=?", a.ID).Take(&follow).Error)
+	require.Equal(t, CancelAwaitUsage, follow.Disposition)
+	require.Positive(t, follow.DueAt)
 }
