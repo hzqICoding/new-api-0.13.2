@@ -122,3 +122,27 @@ func AdminSeatCredit(c *gin.Context) {
 	}
 	c.JSON(200, gin.H{"success": true, "data": gin.H{"applied": true}})
 }
+
+func AdminSeatRebase(c *gin.Context) {
+	if !c.GetBool("use_access_token") || len(c.Request.Header.Values("Authorization")) != 1 || !model.ResetV2Actor(c.GetInt("id")) {
+		adminResourceError(c, 403, "service_auth_required")
+		return
+	}
+	var req struct {
+		Group    string `json:"expected_group"`
+		Expected *int64 `json:"expected_quota"`
+		Through  *int64 `json:"through_log_id"`
+		Ceiling  *int64 `json:"ceiling_quota"`
+	}
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 || c.ShouldBindJSON(&req) != nil || req.Expected == nil || req.Through == nil || req.Ceiling == nil || *req.Through < 0 || *req.Ceiling < 0 || !model.IsCarpoolSeatGroup(req.Group) {
+		adminResourceError(c, 400, "invalid_request")
+		return
+	}
+	ok, err := model.RebaseSeatQuota(c.Request.Context(), id, c.GetInt("id"), c.GetInt("role"), req.Group, *req.Through, *req.Expected, *req.Ceiling)
+	if err != nil {
+		adminResourceError(c, 409, "rebase_unavailable")
+		return
+	}
+	adminResourceResult(c, gin.H{"applied": ok, "retry": !ok})
+}

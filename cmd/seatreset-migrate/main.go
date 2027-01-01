@@ -31,6 +31,9 @@ func run() error {
 			return model.ErrWalletUnavailable
 		}
 	}
+	if err := model.MigrateSeatIsolation(db); err != nil {
+		return err
+	}
 	return model.MigrateSeatResetV2(db)
 }
 func main() {

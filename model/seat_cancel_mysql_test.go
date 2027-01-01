@@ -52,6 +52,12 @@ func TestCancel499MySQL84(t *testing.T) {
 		require.False(t, db.Migrator().HasTable(&SeatCancelReceipt{}))
 		require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &Channel{}, &Log{}, &SeatTransferOperation{}, &AdminQuotaResetOperation{}, &SeatResetIntent{}, &SeatUsageAttempt{}))
 		require.NoError(t, MigrateSeatWallet(db))
+		if os.Getenv("FIXTURE144B") == "true" {
+			// Reproduce pre-144B DDL and ensure existing rows get zero, not NULL.
+			require.NoError(t, db.Exec("ALTER TABLE seat_wallet_operations DROP COLUMN isolated_at").Error)
+			require.False(t, SeatIsolationReady(db))
+			require.NoError(t, db.Exec("INSERT INTO seat_wallet_operations(id,fingerprint,user_id,state) VALUES ('pre144','test',799,'refunded')").Error)
+		}
 		return
 	}
 	require.Equal(t, "verify", phase)
@@ -75,6 +81,16 @@ func TestCancel499MySQL84(t *testing.T) {
 	}()
 	require.NoError(t, db.Create(&User{Id: 701, Group: walletTestGroup, Username: "synthetic", Status: common.UserStatusEnabled, Quota: 1000000}).Error)
 	require.NoError(t, db.Create(&Token{Id: 702, UserId: 701, Group: walletTestGroup, Key: "fixture-only", Status: common.TokenStatusEnabled, UnlimitedQuota: true, RemainQuota: 300000}).Error)
+	if os.Getenv("FIXTURE144B") == "true" {
+		require.True(t, SeatIsolationReady(db))
+		var old int64
+		require.NoError(t, db.Raw("SELECT COUNT(*) FROM seat_wallet_operations WHERE id='pre144' AND isolated_at=0").Scan(&old).Error)
+		require.EqualValues(t, 1, old)
+		require.NoError(t, db.AutoMigrate(&QuotaData{}))
+		require.NoError(t, db.Create(&Channel{Id: 704, Name: "fixture", Status: 1}).Error)
+		mysqlSeatRebase(t)
+		return
+	}
 	if os.Getenv("FIXTURE146_ROLLOVER") == "true" {
 		require.NoError(t, db.AutoMigrate(&QuotaData{}))
 		require.NoError(t, db.Create(&Channel{Id: 704, Name: "fixture", Status: 1}).Error)

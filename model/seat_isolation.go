@@ -76,3 +76,31 @@ func settlementToken(tx *gorm.DB, op *SeatWalletOperation, u *User, authorize bo
 	}
 	return walletToken(tx, &current, false)
 }
+
+// Offline, additive-only migration. Do not auto-alter the rest of the
+// production ledger. An incompatible existing definition needs review.
+func MigrateSeatIsolation(db *gorm.DB) error {
+	if db == nil || !db.Migrator().HasTable(&SeatWalletOperation{}) {
+		return ErrWalletUnavailable
+	}
+	if !db.Migrator().HasColumn(&SeatWalletOperation{}, "isolated_at") {
+		if err := db.Migrator().AddColumn(&SeatWalletOperation{}, "IsolatedAt"); err != nil {
+			return err
+		}
+	}
+	if !SeatIsolationReady(db) {
+		return ErrWalletUnavailable
+	}
+	return nil
+}
+
+func SeatIsolationReady(db *gorm.DB) bool {
+	if db == nil {
+		return false
+	}
+	if db.Dialector.Name() != "mysql" {
+		return db.Migrator().HasColumn(&SeatWalletOperation{}, "isolated_at")
+	}
+	var n int64
+	return db.Raw("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='seat_wallet_operations' AND column_name='isolated_at' AND data_type='bigint' AND is_nullable='NO' AND column_default='0'").Scan(&n).Error == nil && n == 1
+}
