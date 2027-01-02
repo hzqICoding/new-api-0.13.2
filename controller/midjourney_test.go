@@ -11,7 +11,11 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
@@ -151,4 +155,47 @@ func TestMidjourneyPollReconcilesAlreadyTerminalTask(t *testing.T) {
 	require.Equal(t, "task", op.Adjustment)
 	require.Equal(t, 100000, op.AdjustedQuota)
 	require.Zero(t, op.AdjustmentLogID)
+}
+
+func TestMidjourneyLegacyRefundUsesOnlyConfirmedUserDebit(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		t.Run(fmt.Sprint(batch), func(t *testing.T) {
+			db, template, _ := midjourneyPollFixture(t)
+			common.BatchUpdateEnabled = batch
+			poll := func(task *model.Midjourney) {
+				item := dto.MidjourneyDto{MjId: task.MjId, Status: model.MidjourneyFailure}
+				applyMidjourneyPollResult(t.Context(), task, item)
+				applyMidjourneyPollResult(t.Context(), task, item)
+			}
+			balance := func(want int) {
+				t.Helper()
+				var user model.User
+				require.NoError(t, db.First(&user, template.UserId).Error)
+				require.Equal(t, want, user.Quota)
+			}
+			unknown := model.Midjourney{UserId: template.UserId, ChannelId: template.ChannelId, MjId: "old-unknown", Action: constant.MjActionSwapFace,
+				Status: "IN_PROGRESS", Code: 21, Quota: 100000}
+			require.NoError(t, db.Create(&unknown).Error)
+			poll(&unknown)
+			balance(900000)
+			info := &relaycommon.RelayInfo{UserId: template.UserId, UserQuota: 900000000, IsPlayground: true}
+			paid, err := service.PostConsumeLegacyMidjourneyQuota(info, 60000)
+			require.NoError(t, err)
+			require.Equal(t, 60000, paid)
+			balance(840000)
+			valid := model.Midjourney{UserId: template.UserId, ChannelId: template.ChannelId, MjId: "new-paid", Action: constant.MjActionImagine,
+				Status: "IN_PROGRESS", Code: 1, Quota: 100000, LegacyPaidQuota: paid}
+			require.NoError(t, db.Create(&valid).Error)
+			public, err := common.Marshal(valid)
+			require.NoError(t, err)
+			require.NotContains(t, string(public), "60000")
+			poll(&valid)
+			balance(900000)
+			var refunds []model.Log
+			require.NoError(t, db.Where("type = ?", model.LogTypeRefund).Find(&refunds).Error)
+			require.Len(t, refunds, 1)
+			require.Equal(t, 60000, refunds[0].Quota)
+			require.NotContains(t, refunds[0].Other, valid.MjId)
+		})
+	}
 }

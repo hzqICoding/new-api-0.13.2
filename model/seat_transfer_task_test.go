@@ -5,7 +5,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestSeatTransferMidjourneyWaitsForLinkedSettlement(t *testing.T) {
@@ -27,6 +30,32 @@ func TestSeatTransferMidjourneyWaitsForLinkedSettlement(t *testing.T) {
 	require.False(t, pending)
 }
 
+func TestMidjourneyLegacyPaymentMigration(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+	require.NoError(t, MigrateMidjourneyLegacyPayment(db))
+	require.True(t, MidjourneyLegacyPaymentReady(db))
+	type oldTask struct {
+		ID    int
+		Quota int
+	}
+	const table = "midjourneys"
+	require.NoError(t, db.Table(table).AutoMigrate(&oldTask{}))
+	require.NoError(t, db.Table(table).Create(&oldTask{ID: 1, Quota: 100}).Error)
+	require.False(t, MidjourneyLegacyPaymentReady(db))
+	require.NoError(t, MigrateMidjourneyLegacyPayment(db))
+	require.NoError(t, MigrateMidjourneyLegacyPayment(db))
+	require.True(t, MidjourneyLegacyPaymentReady(db))
+	var saved Midjourney
+	require.NoError(t, db.First(&saved, 1).Error)
+	require.Zero(t, saved.LegacyPaidQuota)
+	require.Equal(t, 100, saved.Quota)
+}
+
 func TestSeatTransferMidjourneyReliableTerminalOutcome(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -38,6 +67,12 @@ func TestSeatTransferMidjourneyReliableTerminalOutcome(t *testing.T) {
 		{"failure_holds_unproved_charge", Midjourney{Status: "FAILURE", Progress: "0%", FinishTime: 1234, Quota: 10}, true},
 		{"nonterminal_full_progress", Midjourney{Status: "IN_PROGRESS", Progress: "100%", FinishTime: 1234}, true},
 		{"terminal_success", Midjourney{Status: "SUCCESS", Progress: "100%", FinishTime: 1234}, false},
+		{"uncharged_edit_without_id", Midjourney{Status: MidjourneyUnknown, Action: constant.MjActionInPaint, Code: 1, Quota: 10}, false},
+		{"explicit_rejection_without_id", Midjourney{Code: 24, Quota: 10}, false},
+		{"uncharged_swap_duplicate_without_id", Midjourney{Status: MidjourneyUnknown, Action: constant.MjActionSwapFace, Code: 21, Quota: 10}, false},
+		{"possibly_charged_duplicate_without_id", Midjourney{Status: MidjourneyUnknown, Action: constant.MjActionImagine, Code: 21, Quota: 10}, true},
+		{"uncharged_edit_with_id", Midjourney{Status: MidjourneyUnknown, Action: constant.MjActionCustomZoom, Code: 1, MjId: "synthetic-id"}, true},
+		{"paid_without_id", Midjourney{Status: MidjourneyUnknown, Action: constant.MjActionImagine, Code: 1, LegacyPaidQuota: 10}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			seatTransferTestDB(t)

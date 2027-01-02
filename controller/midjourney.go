@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -192,13 +191,18 @@ func saveMidjourneyPollResult(ctx context.Context, before, updated *model.Midjou
 		return won
 	}
 	logger.LogInfo(ctx, fmt.Sprintf("%s event=task_terminal task=%d channel=%d status=%s", midjourneyLogTag, updated.Id, updated.ChannelId, updated.Status))
-	if handled := settleMidjourneyTask(ctx, updated); handled || updated.Status != model.MidjourneyFailure ||
-		updated.Quota <= 0 || before.Code != 1 && before.Code != 21 && before.Code != 22 ||
-		updated.Action == constant.MjActionInPaint || updated.Action == constant.MjActionCustomZoom {
+	if handled := settleMidjourneyTask(ctx, updated); handled || updated.Status != model.MidjourneyFailure {
+		return true
+	}
+	paid := updated.LegacyPaidQuota
+	if paid <= 0 {
+		if updated.Quota > 0 {
+			logger.LogWarn(ctx, fmt.Sprintf("%s event=legacy_charge_unconfirmed task=%d channel=%d", midjourneyLogTag, updated.Id, updated.ChannelId))
+		}
 		return true
 	}
 	// Legacy billing keeps the one-time refund behind the terminal update.
-	if err := model.IncreaseUserQuota(updated.UserId, updated.Quota, false); err != nil {
+	if err := model.IncreaseUserQuota(updated.UserId, paid, true); err != nil {
 		logger.LogError(ctx, fmt.Sprintf("%s event=legacy_refund_failed task=%d channel=%d", midjourneyLogTag, updated.Id, updated.ChannelId))
 		return true
 	}
@@ -207,8 +211,8 @@ func saveMidjourneyPollResult(ctx context.Context, before, updated *model.Midjou
 		LogType:   model.LogTypeRefund,
 		ChannelId: updated.ChannelId,
 		ModelName: service.CovertMjpActionToModelName(updated.Action),
-		Quota:     updated.Quota,
-		Other:     map[string]any{"task_id": updated.MjId, "reason": "构图失败"},
+		Quota:     paid,
+		Other:     map[string]any{"midjourney_task_id": updated.Id, "reason": "构图失败"},
 	})
 	return true
 }

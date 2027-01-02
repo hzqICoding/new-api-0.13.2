@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 
+	"github.com/QuantumNous/new-api/constant"
+
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -45,6 +47,41 @@ type Midjourney struct {
 	Quota       int    `json:"quota"`
 	Buttons     string `json:"buttons"`
 	Properties  string `json:"properties"`
+
+	LegacyPaidQuota int `json:"-" gorm:"not null;default:0"`
+}
+
+func (midjourney Midjourney) noChargeWithoutTaskID() bool {
+	if midjourney.MjId != "" || midjourney.LegacyPaidQuota != 0 {
+		return false
+	}
+	if (midjourney.Status == MidjourneyUnknown && midjourney.Quota == 0) ||
+		midjourney.Action == constant.MjActionInPaint || midjourney.Action == constant.MjActionCustomZoom {
+		return true
+	}
+	// These are explicit submission rejections. SwapFace never charged the
+	// duplicate and queued responses which other actions could charge.
+	switch midjourney.Code {
+	case 3, 4, 23, 24:
+		return true
+	case 21, 22:
+		return midjourney.Action == constant.MjActionSwapFace
+	}
+	return false
+}
+
+func MigrateMidjourneyLegacyPayment(db *gorm.DB) error {
+	if db == nil {
+		return ErrWalletUnavailable
+	}
+	if db.Migrator().HasTable(&Midjourney{}) && !db.Migrator().HasColumn(&Midjourney{}, "legacy_paid_quota") {
+		return db.Migrator().AddColumn(&Midjourney{}, "LegacyPaidQuota")
+	}
+	return nil
+}
+
+func MidjourneyLegacyPaymentReady(db *gorm.DB) bool {
+	return db != nil && (!db.Migrator().HasTable(&Midjourney{}) || db.Migrator().HasColumn(&Midjourney{}, "legacy_paid_quota"))
 }
 
 // TaskQueryParams 用于包含所有搜索条件的结构体，可以根据需求添加更多字段

@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -179,6 +180,21 @@ func coverMidjourneyTaskDto(c *gin.Context, originTask *model.Midjourney) (midjo
 	return
 }
 
+func chargeLegacyMidjourneyTask(c *gin.Context, info *relaycommon.RelayInfo, task *model.Midjourney, modelName string, price types.PriceData) {
+	paid, err := service.PostConsumeLegacyMidjourneyQuota(info, price.Quota)
+	if err != nil {
+		common.SysLog(fmt.Sprintf("module=midjourney event=legacy_charge_unconfirmed user=%d channel=%d", info.UserId, info.ChannelId))
+	}
+	task.LegacyPaidQuota = paid
+	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
+		ChannelId: info.ChannelId, ModelName: modelName, TokenName: c.GetString("token_name"), Quota: price.Quota,
+		Content: fmt.Sprintf("模型固定价格 %.2f，分组倍率 %.2f，操作 %s", price.ModelPrice, price.GroupRatioInfo.LogGroupRatio(), task.Action),
+		TokenId: info.TokenId, Group: info.UsingGroup, Other: service.GenerateMjOtherInfo(info, price),
+	})
+	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, price.Quota)
+	model.UpdateChannelUsedQuota(info.ChannelId, price.Quota)
+}
+
 func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyResponse {
 	var swapFaceRequest dto.SwapFaceRequest
 	err := common.UnmarshalBodyReusable(c, &swapFaceRequest)
@@ -226,34 +242,6 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	if err != nil {
 		return &mjResp.Response
 	}
-	defer func() {
-		if service.DurableWalletID(info) != "" {
-			return
-		}
-
-		if mjResp.StatusCode == 200 && mjResp.Response.Code == 1 {
-			err := service.PostConsumeQuota(info, priceData.Quota, 0, true)
-			if err != nil {
-				common.SysLog("error consuming token remain quota: " + err.Error())
-			}
-
-			tokenName := c.GetString("token_name")
-			logContent := fmt.Sprintf("模型固定价格 %.2f，分组倍率 %.2f，操作 %s", priceData.ModelPrice, priceData.GroupRatioInfo.LogGroupRatio(), constant.MjActionSwapFace)
-			other := service.GenerateMjOtherInfo(info, priceData)
-			model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
-				ChannelId: info.ChannelId,
-				ModelName: modelName,
-				TokenName: tokenName,
-				Quota:     priceData.Quota,
-				Content:   logContent,
-				TokenId:   info.TokenId,
-				Group:     info.UsingGroup,
-				Other:     other,
-			})
-			model.UpdateUserUsedQuotaAndRequestCount(info.UserId, priceData.Quota)
-			model.UpdateChannelUsedQuota(info.ChannelId, priceData.Quota)
-		}
-	}()
 	midjResponse := &mjResp.Response
 	midjourneyTask := &model.Midjourney{
 		UserId:      info.UserId,
@@ -290,6 +278,11 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 			err = midjourneyTask.Insert()
 		}
 	} else {
+		if mjResp.StatusCode == http.StatusOK && midjResponse.Code == 1 {
+			chargeLegacyMidjourneyTask(c, info, midjourneyTask, modelName, priceData)
+		} else if midjourneyTask.MjId == "" {
+			midjourneyTask.Quota = 0
+		}
 		err = midjourneyTask.Insert()
 	}
 	if err != nil {
@@ -560,34 +553,6 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	}
 	midjResponse := &midjResponseWithStatus.Response
 
-	defer func() {
-		if service.DurableWalletID(relayInfo) != "" {
-			return
-		}
-
-		if consumeQuota && midjResponseWithStatus.StatusCode == 200 {
-			err := service.PostConsumeQuota(relayInfo, priceData.Quota, 0, true)
-			if err != nil {
-				common.SysLog("error consuming token remain quota: " + err.Error())
-			}
-			tokenName := c.GetString("token_name")
-			logContent := fmt.Sprintf("模型固定价格 %.2f，分组倍率 %.2f，操作 %s，ID %s", priceData.ModelPrice, priceData.GroupRatioInfo.LogGroupRatio(), midjRequest.Action, midjResponse.Result)
-			other := service.GenerateMjOtherInfo(relayInfo, priceData)
-			model.RecordConsumeLog(c, relayInfo.UserId, model.RecordConsumeLogParams{
-				ChannelId: relayInfo.ChannelId,
-				ModelName: modelName,
-				TokenName: tokenName,
-				Quota:     priceData.Quota,
-				Content:   logContent,
-				TokenId:   relayInfo.TokenId,
-				Group:     relayInfo.UsingGroup,
-				Other:     other,
-			})
-			model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, priceData.Quota)
-			model.UpdateChannelUsedQuota(relayInfo.ChannelId, priceData.Quota)
-		}
-	}()
-
 	// 文档：https://github.com/novicezk/midjourney-proxy/blob/main/docs/api.md
 	//1-提交成功
 	// 21-任务已存在（处理中或者有结果了） {"code":21,"description":"任务已存在","result":"0741798445574458","properties":{"status":"SUCCESS","imageUrl":"https://xxxx"}}
@@ -673,6 +638,11 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			err = midjourneyTask.Insert()
 		}
 	} else {
+		if consumeQuota && midjResponseWithStatus.StatusCode == http.StatusOK {
+			chargeLegacyMidjourneyTask(c, relayInfo, midjourneyTask, modelName, priceData)
+		} else if midjourneyTask.MjId == "" {
+			midjourneyTask.Quota = 0
+		}
 		err = midjourneyTask.Insert()
 	}
 	if err != nil {

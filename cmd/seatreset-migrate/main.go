@@ -37,6 +37,9 @@ func run() error {
 	if err := model.MigrateSeatCreditBinding(db); err != nil {
 		return err
 	}
+	if err := model.MigrateMidjourneyLegacyPayment(db); err != nil {
+		return err
+	}
 	return model.MigrateSeatResetV2(db)
 }
 func main() {

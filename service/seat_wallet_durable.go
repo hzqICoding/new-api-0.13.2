@@ -336,6 +336,30 @@ func CheckPreviousSeatPayment(c *gin.Context, info *relaycommon.RelayInfo) *type
 	return nil
 }
 
+// PostConsumeLegacyMidjourneyQuota returns only a confirmed user-balance debit.
+func PostConsumeLegacyMidjourneyQuota(info *relaycommon.RelayInfo, quota int) (int, error) {
+	if !common.BatchUpdateEnabled || quota <= 0 || info.BillingSource == BillingSourceSubscription {
+		if err := PostConsumeQuota(info, quota, 0, true); err != nil {
+			return 0, err
+		}
+		if info.BillingSource == BillingSourceSubscription {
+			return 0, nil
+		}
+		return max(0, quota), nil
+	}
+	// The task receipt must not outlive a debit still queued in memory.
+	if err := model.DecreaseUserQuota(info.UserId, quota, true); err != nil {
+		return 0, err
+	}
+	if !info.IsPlayground {
+		if err := model.DecreaseTokenQuota(info.TokenId, info.TokenKey, quota); err != nil {
+			return 0, err
+		}
+	}
+	checkAndSendQuotaNotify(info, quota, 0)
+	return quota, nil
+}
+
 // Fixed-price Midjourney historically debits the wallet directly and does
 // not choose a subscription. Preserve this funding choice for managed seats.
 func BeginMidjourneyWallet(c *gin.Context, info *relaycommon.RelayInfo, price types.PriceData) error {

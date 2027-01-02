@@ -19,7 +19,7 @@ func seatTransferPendingTask(tx *gorm.DB, userID int) (bool, error) {
 	}
 
 	var tasks []Midjourney
-	if err := tx.Select("id", "channel_id", "mj_id", "quota", "status", "finish_time", "fail_reason").
+	if err := tx.Select("id", "channel_id", "mj_id", "quota", "legacy_paid_quota", "status", "finish_time", "fail_reason", "action", "code").
 		Where("user_id = ? AND COALESCE(status, '') <> ? AND (COALESCE(status, '') <> ? OR COALESCE(progress, '') <> ?)",
 			userID, MidjourneySuccess, MidjourneyFailure, "100%").Find(&tasks).Error; err != nil {
 		return false, err
@@ -28,7 +28,7 @@ func seatTransferPendingTask(tx *gorm.DB, userID int) (bool, error) {
 		if historical[task.Id] == task.ChannelId && historical[task.Id] != 0 {
 			continue
 		}
-		if task.Status == MidjourneyUnknown && task.MjId == "" && task.Quota == 0 {
+		if task.noChargeWithoutTaskID() {
 			continue
 		}
 		if !task.TerminalOutcome() {
