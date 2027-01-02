@@ -208,14 +208,16 @@ func InitDB() (err error) {
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
 		if enabled || !common.IsMasterNode {
-			return nil
+			return initializeSeatAccess(DB, enabled || db.Dialector.Name() != "sqlite")
 		}
 		if common.UsingMySQL {
 			//_, _ = sqlDB.Exec("ALTER TABLE channels MODIFY model_mapping TEXT;") // TODO: delete this line when most users have upgraded
 		}
 		common.SysLog("database migration started")
-		err = migrateDB()
-		return err
+		if err = migrateDB(); err != nil {
+			return err
+		}
+		return initializeSeatAccess(DB, true)
 	} else {
 		common.FatalLog(err)
 	}
@@ -273,6 +275,7 @@ func migrateDB() error {
 		&AdminResourceOperation{},
 		&AdminQuotaResetOperation{},
 		&SeatTransferOperation{},
+		&SeatAccessPolicy{},
 		&User{},
 		&PasskeyCredential{},
 		&Option{},
@@ -330,6 +333,7 @@ func migrateDBFast() error {
 		{&AdminResourceOperation{}, "AdminResourceOperation"},
 		{&AdminQuotaResetOperation{}, "AdminQuotaResetOperation"},
 		{&SeatTransferOperation{}, "SeatTransferOperation"},
+		{&SeatAccessPolicy{}, "SeatAccessPolicy"},
 		{&User{}, "User"},
 		{&PasskeyCredential{}, "PasskeyCredential"},
 		{&Option{}, "Option"},

@@ -51,6 +51,8 @@ func walletAPIError(err error) *types.NewAPIError {
 	switch {
 	case errors.Is(err, model.ErrWalletReplay):
 		code, status, message = "seat_wallet_replay", http.StatusConflict, "此业务操作已登记，请勿重复提交"
+	case errors.Is(err, model.ErrSeatAccessInactive):
+		code, status, message = "seat_access_inactive", http.StatusForbidden, "拼车座位已到期或已停用"
 	case errors.Is(err, model.ErrWalletConflict):
 		code, status, message = "seat_wallet_conflict", http.StatusConflict, "业务操作号冲突或钱包状态已变化"
 	case errors.Is(err, model.ErrWalletBusy):

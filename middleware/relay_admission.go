@@ -82,6 +82,8 @@ func readRelayCaller(c *gin.Context, userID int) *model.User {
 	if err != nil {
 		if c.Request.Context().Err() != nil {
 			c.Abort()
+		} else if errors.Is(err, model.ErrSeatAccessInactive) {
+			abortInactiveSeat(c)
 		} else {
 			abortWithOpenAiMessage(c, http.StatusInternalServerError, common.TranslateMessage(c, i18n.MsgDatabaseError))
 		}
@@ -92,6 +94,25 @@ func readRelayCaller(c *gin.Context, userID int) *model.User {
 		return nil
 	}
 	return user
+}
+
+func abortInactiveSeat(c *gin.Context) {
+	abortWithOpenAiMessage(c, http.StatusForbidden, "拼车座位已到期或已停用", types.ErrorCode("seat_access_inactive"))
+}
+
+func allowSeatAccess(c *gin.Context, userID int, group string) bool {
+	err := model.CheckSeatAccess(c.Request.Context(), userID, group)
+	switch {
+	case err == nil:
+		return true
+	case c.Request.Context().Err() != nil:
+		c.Abort()
+	case errors.Is(err, model.ErrSeatAccessInactive):
+		abortInactiveSeat(c)
+	default:
+		abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "无法确认拼车座位状态，请稍后重试", types.ErrorCode("seat_access_unavailable"))
+	}
+	return false
 }
 
 func readRelayIdentity(c *gin.Context, key string, specific bool, channel string, initial bool) *relayIdentity {

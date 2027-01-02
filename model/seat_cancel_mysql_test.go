@@ -53,6 +53,8 @@ func TestCancel499MySQL84(t *testing.T) {
 		require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &Channel{}, &Log{}, &SeatTransferOperation{}, &AdminQuotaResetOperation{}, &SeatResetIntent{}, &SeatUsageAttempt{}))
 		require.NoError(t, MigrateSeatWallet(db))
 		if os.Getenv("FIXTURE144B") == "true" {
+			require.False(t, db.Migrator().HasTable(&SeatAccessPolicy{}))
+			require.ErrorIs(t, initializeSeatAccess(db, true), ErrWriterUnavailable)
 			// Reproduce pre-144B DDL and ensure existing rows get zero, not NULL.
 			require.NoError(t, db.Exec("ALTER TABLE seat_wallet_operations DROP COLUMN isolated_at").Error)
 			require.False(t, SeatIsolationReady(db))
@@ -98,6 +100,7 @@ func TestCancel499MySQL84(t *testing.T) {
 		require.NoError(t, db.Create(&Channel{Id: 704, Name: "fixture", Status: 1}).Error)
 		mysqlSeatRebase(t)
 		mysqlCreditConflict(t)
+		mysqlSeatAccessVersions(t)
 		return
 	}
 	if os.Getenv("FIXTURE146_ROLLOVER") == "true" {
@@ -169,6 +172,93 @@ func TestCancel499MySQL84(t *testing.T) {
 	require.NoError(t, db.Model(&Log{}).Count(&n).Error)
 	require.Zero(t, n)
 	t.Logf("mysql=%s transactions=100 budget_lock_reads=%d unpriced=12 flagged=88 waived=0 balance=1000000 consume=0", version, locks.Load())
+}
+
+func mysqlSeatAccessVersions(t *testing.T) {
+	t.Helper()
+	t.Setenv("NEWAPI_SEAT_RESET_V2_ACTOR", "123")
+	previous := seatAccessDB.Load()
+	t.Cleanup(func() { seatAccessDB.Store(previous) })
+	require.NoError(t, initializeSeatAccess(DB, true))
+	ctx := t.Context()
+	user := User{Id: 2701, Username: "access-fixture", AffCode: "access-fixture", Group: walletTestGroup,
+		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 98765, UsedQuota: 4321, RequestCount: 7}
+	require.NoError(t, DB.Create(&user).Error)
+	token := Token{Id: 2702, UserId: user.Id, Key: "accessfixturekey", Group: user.Group, Status: common.TokenStatusEnabled,
+		RemainQuota: 22222, UsedQuota: 1234, ExpiredTime: time.Now().Add(time.Hour).Unix()}
+	require.NoError(t, DB.Create(&token).Error)
+	command := func(revision int64) SeatAccessInput {
+		return SeatAccessInput{SeatID: 2088, ExpectedGroup: user.Group, Revision: revision,
+			EffectiveUntil: token.ExpiredTime + revision, Enabled: revision%2 != 0}
+	}
+	read := func() SeatAccessInput {
+		var row SeatAccessPolicy
+		require.NoError(t, DB.First(&row, "user_id = ?", user.Id).Error)
+		return row.SeatAccessInput
+	}
+	initial, err := PutSeatAccess(ctx, user.Id, 123, common.RoleAdminUser, command(1))
+	require.NoError(t, err)
+	for range 2 {
+		require.NoError(t, MigrateSeatResetV2(DB))
+		require.NoError(t, initializeSeatAccess(DB, true))
+		require.Equal(t, initial, read())
+	}
+	for _, round := range []struct {
+		versions []int64
+		max      int64
+	}{
+		{versions: []int64{19, 6, 24, 13, 21, 2, 24, 8, 23, 20}, max: 24},
+		{versions: []int64{25, 36, 28, 22, 37, 35, 32, 26, 37, 34}, max: 37},
+	} {
+		start := make(chan struct{})
+		type outcome struct {
+			pending SeatAccessInput
+			stored  SeatAccessInput
+			err     error
+		}
+		results := make(chan outcome, len(round.versions))
+		for _, revision := range round.versions {
+			go func() {
+				<-start
+				pending := command(revision)
+				stored, err := PutSeatAccess(ctx, user.Id, 123, common.RoleAdminUser, pending)
+				results <- outcome{pending: pending, stored: stored, err: err}
+			}()
+		}
+		close(start)
+		max := command(round.max)
+		for range round.versions {
+			result := <-results
+			if result.err == nil {
+				require.Equal(t, result.pending, result.stored)
+			} else {
+				require.Less(t, result.pending.Revision, max.Revision)
+				require.ErrorIs(t, result.err, ErrAdminResourceConflict)
+			}
+		}
+		require.Equal(t, max, read())
+		_, err := ReadRelayUser(ctx, user.Id)
+		if max.Enabled {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrSeatAccessInactive)
+		}
+	}
+	_, err = PutSeatAccess(ctx, user.Id, 123, common.RoleAdminUser, command(24))
+	require.ErrorIs(t, err, ErrAdminResourceConflict)
+	var stored User
+	require.NoError(t, DB.First(&stored, user.Id).Error)
+	require.Equal(t, []int{user.Quota, user.UsedQuota, user.RequestCount, user.Status}, []int{stored.Quota, stored.UsedQuota, stored.RequestCount, stored.Status})
+	var key Token
+	require.NoError(t, DB.First(&key, token.Id).Error)
+	require.Equal(t, []int{token.RemainQuota, token.UsedQuota, token.Status}, []int{key.RemainQuota, key.UsedQuota, key.Status})
+	require.Equal(t, token.ExpiredTime, key.ExpiredTime)
+	var rows int64
+	require.NoError(t, DB.Model(&SeatWalletOperation{}).Where("user_id = ?", user.Id).Count(&rows).Error)
+	require.Zero(t, rows)
+	require.NoError(t, DB.Model(&Log{}).Where("user_id = ?", user.Id).Count(&rows).Error)
+	require.Zero(t, rows)
+	t.Log("seat access DDL replayed twice with prior record intact; 20 concurrent updates ended at pause 24 and renewal 37; user, key funds and consumption records unchanged")
 }
 
 // Apply and cancel race with the same durable ID. A writer which wins

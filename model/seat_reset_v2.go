@@ -107,7 +107,7 @@ func MigrateSeatResetV2(db *gorm.DB) error {
 	if db == nil || os.Getenv("LOG_SQL_DSN") != "" {
 		return ErrWalletUnavailable
 	}
-	return db.AutoMigrate(&SeatResetIntent{}, &SeatUsageAttempt{}, &SeatCancelReceipt{}, &SeatCycleWindowBalance{})
+	return db.AutoMigrate(&SeatResetIntent{}, &SeatUsageAttempt{}, &SeatCancelReceipt{}, &SeatCycleWindowBalance{}, &SeatAccessPolicy{})
 }
 
 func (in SeatResetRequest) result(state string) SeatResetResult {
@@ -257,7 +257,7 @@ func SeatResetV2(ctx context.Context, action string, in SeatResetRequest) (SeatR
 			if in.ExpiresAt <= time.Now().Unix() {
 				return in.result("conflict"), nil
 			}
-			user, e := ReadRelayUser(ctx, in.TargetID)
+			user, e := readRelayUserIdentity(ctx, in.TargetID)
 			if e != nil {
 				return SeatResetResult{}, e
 			}

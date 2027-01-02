@@ -410,6 +410,9 @@ func TokenAuth() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthUserBanned))
 			return
 		}
+		if !allowSeatAccess(c, token.UserId, userCache.Group) {
+			return
+		}
 
 		userCache.WriteContext(c)
 

@@ -287,6 +287,9 @@ func postSeatWallet(tx *gorm.DB, op *SeatWalletOperation, user *User, delta int,
 		}
 	}
 	if authorize {
+		if err := checkSeatAccess(tx, user.Id, user.Group); err != nil {
+			return err
+		}
 		if user.DeletedAt.Valid || user.Status != common.UserStatusEnabled || token.Status != common.TokenStatusEnabled ||
 			token.ExpiredTime > 0 && token.ExpiredTime <= time.Now().Unix() {
 			return ErrWalletConflict
@@ -455,6 +458,9 @@ func markSeatWallet(ctx context.Context, id, stage string, channelID int, ip str
 				return err
 			}
 			if err := authorizeWallet(user, token, op, ip, op.ReservedQuota); err != nil {
+				return err
+			}
+			if err := checkSeatAccess(tx, user.Id, user.Group); err != nil {
 				return err
 			}
 			if moving, err := seatTransferPending(tx, op.UserID); err != nil {

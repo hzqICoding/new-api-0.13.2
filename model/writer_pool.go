@@ -68,6 +68,9 @@ func openWriterDBWithHalt(dsn string, cfg writerlease.Config, halt func()) (*gor
 	if !db.Migrator().HasTable(&SeatWalletOperation{}) || !db.Migrator().HasTable(&SeatWalletEvent{}) || !db.Migrator().HasColumn(&SeatWalletOperation{}, "token_identity") || !SeatIsolationReady(db) {
 		return nil, ErrWriterUnavailable
 	}
+	if !db.Migrator().HasTable(&SeatAccessPolicy{}) {
+		return nil, ErrWriterUnavailable
+	}
 	if cycleLedgerEnabled() && (!db.Migrator().HasTable(&SeatCycleWindowBalance{}) || !SeatCreditSchemaReady(db)) {
 		return nil, ErrWriterUnavailable
 	}

@@ -259,17 +259,9 @@ func prepareSeatTransfer(tx *gorm.DB, user *User, in SeatTransferInput, pending 
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, err
 	}
-	var pendingTasks int64
-	if err := tx.Model(&Task{}).Where("user_id = ? AND status NOT IN ?", user.Id, []TaskStatus{TaskStatusSuccess, TaskStatusFailure}).Count(&pendingTasks).Error; err != nil {
+	if pending, err := seatTransferPendingTask(tx, user.Id); err != nil {
 		return nil, err
-	}
-	if pendingTasks != 0 {
-		return nil, ErrAdminResourceConflict
-	}
-	if err := tx.Model(&Midjourney{}).Where("user_id = ? AND progress <> ?", user.Id, "100%").Count(&pendingTasks).Error; err != nil {
-		return nil, err
-	}
-	if pendingTasks != 0 {
+	} else if pending {
 		return nil, ErrAdminResourceConflict
 	}
 	var oldTokens []Token
@@ -350,6 +342,9 @@ func completeSeatTransfer(tx *gorm.DB, user *User, op SeatTransferOperation, pai
 		return err
 	}
 	if err := advanceCreditGeneration(tx, user.Id); err != nil {
+		return err
+	}
+	if err := moveSeatAccess(tx, user.Id, op.SourceGroup, op.TargetGroup); err != nil {
 		return err
 	}
 	return tx.Model(user).Updates(map[string]any{"group": op.TargetGroup, "quota": min(user.Quota, ceiling)}).Error

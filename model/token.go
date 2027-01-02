@@ -215,7 +215,7 @@ func (token *Token) relayValidationStatus(now int64) int {
 	if token.Status != common.TokenStatusEnabled {
 		return token.Status
 	}
-	if token.ExpiredTime != -1 && token.ExpiredTime < now {
+	if token.ExpiredTime != -1 && (token.ExpiredTime < now || token.ExpiredTime == now && IsCarpoolSeatGroup(token.Group)) {
 		return common.TokenStatusExpired
 	}
 	if !token.UnlimitedQuota && token.RemainQuota <= 0 {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -36,8 +37,50 @@ func ReadRelayToken(ctx context.Context, key string) (*Token, error) {
 	return &token, nil
 }
 
-// ReadRelayUser reads only the caller identity and policy fields.
+// ReadRelayUser reads the caller identity and enforces the admission policy.
 func ReadRelayUser(ctx context.Context, userID int) (*User, error) {
+	if DB == nil {
+		return nil, ErrDatabase
+	}
+	if seatAccessDB.Load() != DB {
+		return readRelayUserIdentity(ctx, userID)
+	}
+	var row struct {
+		User          `gorm:"embedded"`
+		PolicyUserID  int
+		PolicyGroup   string
+		PolicyUntil   int64
+		PolicyEnabled bool
+	}
+	var columns []clause.Column
+	for _, name := range []string{"id", "group", "email", "quota", "role", "status", "username", "setting"} {
+		columns = append(columns, clause.Column{Table: "users", Name: name})
+	}
+	columns = append(columns,
+		clause.Column{Table: "seat_access", Name: "user_id", Alias: "policy_user_id"},
+		clause.Column{Table: "seat_access", Name: "expected_group", Alias: "policy_group"},
+		clause.Column{Table: "seat_access", Name: "effective_until", Alias: "policy_until"},
+		clause.Column{Table: "seat_access", Name: "enabled", Alias: "policy_enabled"},
+	)
+	err := relayIdentityDB(ctx).Model(&User{}).Clauses(clause.Select{Columns: columns}).
+		Joins("LEFT JOIN seat_access_policies AS seat_access ON seat_access.user_id = users.id").
+		Where("users.id = ?", userID).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, gorm.ErrRecordNotFound
+	}
+	if err != nil {
+		return nil, ErrDatabase
+	}
+	if row.PolicyUserID != 0 {
+		if err := evaluateSeatAccess(row.Group, row.PolicyGroup, row.PolicyUntil, row.PolicyEnabled); err != nil {
+			return nil, err
+		}
+	}
+	return &row.User, nil
+}
+
+// Control-plane checks read the account identity independently of relay admission.
+func readRelayUserIdentity(ctx context.Context, userID int) (*User, error) {
 	if DB == nil {
 		return nil, ErrDatabase
 	}
