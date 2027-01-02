@@ -2,8 +2,6 @@ package model
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -79,30 +77,4 @@ func AdjustSeatWallet(ctx context.Context, id, kind, taskRef string, target int,
 		op.Adjustment, op.AdjustedQuota = kind, target
 		return persistWallet(tx, op, kind, delta, op.AdjustmentLogID)
 	})
-}
-
-// Use the local row ID, never a vendor task ID that can collide between
-// channels. Legacy tasks without a wallet receipt retain their old path.
-func FinalizeMidjourneySeatWallet(ctx context.Context, row *Midjourney, refund bool) (bool, error) {
-	if !HasSeatWalletLedger(DB) {
-		return false, nil
-	}
-	db, err := walletDB(ctx)
-	if err != nil {
-		return true, err
-	}
-	ref := fmt.Sprintf("mj:%d", row.Id)
-	var op SeatWalletOperation
-	err = db.Select("id").Take(&op, "task_ref = ? AND user_id = ?", ref, row.UserId).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return true, err
-	}
-	target := row.Quota
-	if refund {
-		target = 0
-	}
-	return true, AdjustSeatWallet(ctx, op.ID, "task", ref, target, Log{Content: "Midjourney task outcome"})
 }

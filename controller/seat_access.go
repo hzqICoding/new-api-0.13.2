@@ -14,6 +14,7 @@ func AdminPutSeatAccess(c *gin.Context) {
 		return
 	}
 	var req struct {
+		Sequence       int64  `json:"sequence"`
 		SeatID         int64  `json:"seat_id"`
 		ExpectedGroup  string `json:"expected_group"`
 		Revision       *int64 `json:"revision"`
@@ -25,7 +26,7 @@ func AdminPutSeatAccess(c *gin.Context) {
 		adminResourceError(c, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	in := model.SeatAccessInput{SeatID: req.SeatID, ExpectedGroup: req.ExpectedGroup, Revision: *req.Revision, EffectiveUntil: *req.EffectiveUntil, Enabled: *req.Enabled}
+	in := model.SeatAccessInput{Sequence: req.Sequence, SeatID: req.SeatID, ExpectedGroup: req.ExpectedGroup, Revision: *req.Revision, EffectiveUntil: *req.EffectiveUntil, Enabled: *req.Enabled}
 	if !in.Valid() {
 		adminResourceError(c, http.StatusBadRequest, "invalid_request")
 		return

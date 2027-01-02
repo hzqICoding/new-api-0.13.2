@@ -1,5 +1,27 @@
 package model
 
+import (
+	"context"
+	"strings"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+const (
+	MidjourneySuccess = "SUCCESS"
+	MidjourneyFailure = "FAILURE"
+	MidjourneyUnknown = "UNKNOWN"
+)
+
+// TerminalOutcome applies to stored rows. The old poller wrote local errors as
+// failures, even though it did not know the provider's outcome.
+func (midjourney *Midjourney) TerminalOutcome() bool {
+	return midjourney.Status == MidjourneySuccess || midjourney.Status == MidjourneyFailure &&
+		midjourney.FinishTime > 0 && !strings.HasPrefix(midjourney.FailReason, "获取渠道信息失败，请联系管理员，渠道ID：") &&
+		midjourney.FailReason != "上游任务超时（超过1小时）"
+}
+
 type Midjourney struct {
 	Id          int    `json:"id"`
 	Code        int    `json:"code"`
@@ -91,14 +113,17 @@ func GetAllTasks(startIdx int, num int, queryParams TaskQueryParams) []*Midjourn
 }
 
 func GetAllUnFinishTasks() []*Midjourney {
-	var tasks []*Midjourney
-	var err error
-	// get all tasks progress is not 100%
-	err = DB.Where("progress != ?", "100%").Find(&tasks).Error
-	if err != nil {
-		return nil
-	}
+	tasks, _ := ListMidjourneyTasksToPoll(context.Background())
 	return tasks
+}
+
+func ListMidjourneyTasksToPoll(ctx context.Context) ([]*Midjourney, error) {
+	var tasks []*Midjourney
+	err := DB.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).
+		Where("COALESCE(status, '') NOT IN ?", []string{MidjourneySuccess, MidjourneyFailure}).
+		Where("COALESCE(status, '') <> ? OR COALESCE(mj_id, '') <> ''", MidjourneyUnknown).
+		Find(&tasks).Error
+	return tasks, err
 }
 
 func GetByOnlyMJId(mjId string) *Midjourney {
@@ -157,13 +182,13 @@ func (midjourney *Midjourney) Update() error {
 	return err
 }
 
-// UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
-// Returns (true, nil) if this caller won the update, (false, nil) if
-// another process already moved the task out of fromStatus.
-// UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
-// Uses Model().Select("*").Updates() to avoid GORM Save()'s INSERT fallback.
-func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) {
-	result := DB.Model(midjourney).Where("status = ?", fromStatus).Select("*").Updates(midjourney)
+// UpdateWithStatus applies a poll result to the row as it was observed.
+// Comparing the finish time also lets a provider replace an ambiguous legacy
+// failure while preventing an older poll from overwriting a verified failure.
+func (midjourney *Midjourney) UpdateWithStatus(ctx context.Context, previous *Midjourney) (bool, error) {
+	result := DB.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).
+		Model(midjourney).Where("COALESCE(status, '') = ? AND COALESCE(finish_time, 0) = ? AND COALESCE(fail_reason, '') = ?",
+		previous.Status, previous.FinishTime, previous.FailReason).Select("*").Updates(midjourney)
 	if result.Error != nil {
 		return false, result.Error
 	}

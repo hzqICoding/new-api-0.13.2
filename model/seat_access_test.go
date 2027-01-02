@@ -132,3 +132,42 @@ func TestSeatAccessRelayUserReadsPolicyAndKeepsIdentityScope(t *testing.T) {
 	require.ErrorIs(t, err, ErrSeatAccessInactive)
 	do139(t, reset, "prepare", "held")
 }
+
+func TestSeatAccessSequenceAcrossReactivation(t *testing.T) {
+	resetFixture(t)
+	ctx := t.Context()
+	set := func(p SeatAccessInput) error {
+		_, err := PutSeatAccess(ctx, 701, 123, common.RoleAdminUser, p)
+		return err
+	}
+	old := SeatAccessInput{SeatID: 88, Sequence: 1, Revision: 8, ExpectedGroup: walletTestGroup, Enabled: true, EffectiveUntil: time.Now().Add(-time.Hour).Unix()}
+	require.NoError(t, set(old))
+	other := SeatAccessInput{SeatID: 99, Sequence: 2, ExpectedGroup: walletTestGroup, Enabled: true}
+	require.NoError(t, set(other))
+	cancelled := other
+	cancelled.Sequence++
+	cancelled.Enabled = false
+	require.NoError(t, set(cancelled))
+	require.ErrorIs(t, CheckSeatAccess(ctx, 701, walletTestGroup), ErrSeatAccessInactive)
+	renewed := old
+	renewed.Sequence = 4
+	renewed.Revision++
+	renewed.EffectiveUntil = time.Now().Add(time.Hour).Unix()
+	require.NoError(t, set(renewed))
+	require.NoError(t, set(renewed))
+	require.NoError(t, CheckSeatAccess(ctx, 701, walletTestGroup))
+	for _, late := range []SeatAccessInput{old, other, cancelled} {
+		require.ErrorIs(t, set(late), ErrAdminResourceConflict)
+	}
+	other.Sequence = 0
+	other.SeatID = 111
+	require.ErrorIs(t, set(other), ErrAdminResourceConflict)
+	suspended := renewed
+	suspended.Enabled = false
+	require.ErrorIs(t, set(suspended), ErrAdminResourceConflict)
+	suspended.Sequence = 5
+	require.NoError(t, set(suspended))
+	require.ErrorIs(t, set(renewed), ErrAdminResourceConflict)
+	require.ErrorIs(t, CheckSeatAccess(ctx, 701, walletTestGroup), ErrSeatAccessInactive)
+	balance146(t, 1000000)
+}

@@ -188,7 +188,7 @@ func mysqlSeatAccessVersions(t *testing.T) {
 		RemainQuota: 22222, UsedQuota: 1234, ExpiredTime: time.Now().Add(time.Hour).Unix()}
 	require.NoError(t, DB.Create(&token).Error)
 	command := func(revision int64) SeatAccessInput {
-		return SeatAccessInput{SeatID: 2088, ExpectedGroup: user.Group, Revision: revision,
+		return SeatAccessInput{SeatID: 2088, Sequence: revision, ExpectedGroup: user.Group, Revision: revision,
 			EffectiveUntil: token.ExpiredTime + revision, Enabled: revision%2 != 0}
 	}
 	read := func() SeatAccessInput {
@@ -244,6 +244,18 @@ func mysqlSeatAccessVersions(t *testing.T) {
 			require.ErrorIs(t, err, ErrSeatAccessInactive)
 		}
 	}
+	// A genuine return to an earlier seat must not be undone by a late
+	// acknowledgement from the newer numbered seat.
+	rejoin := command(39)
+	rejoin.SeatID = 2087
+	rejoin.Revision = 2
+	_, err = PutSeatAccess(ctx, user.Id, 123, common.RoleAdminUser, rejoin)
+	require.NoError(t, err)
+	require.Equal(t, rejoin, read())
+	_, err = PutSeatAccess(ctx, user.Id, 123, common.RoleAdminUser, command(37))
+	require.ErrorIs(t, err, ErrAdminResourceConflict)
+	require.Equal(t, rejoin, read())
+	t.Log("earlier seat rebound with higher sequence; older delivery rejected")
 	_, err = PutSeatAccess(ctx, user.Id, 123, common.RoleAdminUser, command(24))
 	require.ErrorIs(t, err, ErrAdminResourceConflict)
 	var stored User
